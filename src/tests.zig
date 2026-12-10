@@ -287,3 +287,92 @@ test "node iterators, hasChildren, isEmpty, asNodes, decodeNodeInto" {
     try kdl.decodeNodeInto(Target, &out, item.getChild("child").?);
     try testing.expectEqualStrings("ok", out.child.?);
 }
+
+test "decodeSliceInto overlay, Options.decodeNode pre-hook, and isParseError" {
+    const Section = struct {
+        a: u16 = 0,
+        b: u16 = 0,
+        points: u8 = 0,
+
+        pub fn decodeKdlNode(self: *@This(), node: kdl.Node) !bool {
+            if (std.mem.eql(u8, node.name(), "point")) {
+                self.points += 1;
+                return true;
+            }
+            return false;
+        }
+    };
+    const Config = struct {
+        rate: u16 = 10,
+        section: ?Section = null,
+        reset_section: ?Section = null,
+        forbidden: u16 = 0,
+        override_val: u16 = 0,
+    };
+
+    const OverlayOpts = struct {
+        pub const max_depth: ?usize = 4;
+        pub fn decodeNode(comptime T: type, out: *T, node: kdl.Node) !bool {
+            if (T == Config) {
+                if (std.mem.eql(u8, node.name(), "forbidden")) return error.InvalidField;
+                if (std.mem.eql(u8, node.name(), "reset-section")) {
+                    out.reset_section = null; // reset before standard decoding
+                    return false;
+                }
+                if (std.mem.eql(u8, node.name(), "override-val")) {
+                    out.override_val = @as(u16, @intCast(try kdl.nodeInt(node))) * 10;
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    var cfg: Config = .{};
+    try kdl.decodeSliceInto(Config, &cfg, testing.allocator,
+        \\rate 30
+        \\section {
+        \\    a 1
+        \\    b 2
+        \\    point
+        \\}
+        \\reset-section {
+        \\    a 10
+        \\    b 20
+        \\}
+    );
+    try testing.expectEqual(@as(u16, 30), cfg.rate);
+    try testing.expectEqual(@as(u16, 1), cfg.section.?.a);
+    try testing.expectEqual(@as(u16, 2), cfg.section.?.b);
+    try testing.expectEqual(@as(u8, 1), cfg.section.?.points);
+
+    // Overlay second layer: `section` preserves `a=1` and appends `point`,
+    // `reset-section` is cleared by Options.decodeNode pre-hook before decoding,
+    // `override-val` is intercepted and scaled by 10.
+    try kdl.decodeSliceIntoOptions(Config, &cfg, testing.allocator,
+        \\section {
+        \\    b 99
+        \\    point
+        \\}
+        \\reset-section {
+        \\    b 5
+        \\}
+        \\override-val 7
+    , OverlayOpts);
+    try testing.expectEqual(@as(u16, 30), cfg.rate);
+    try testing.expectEqual(@as(u16, 1), cfg.section.?.a);
+    try testing.expectEqual(@as(u16, 99), cfg.section.?.b);
+    try testing.expectEqual(@as(u8, 2), cfg.section.?.points);
+    try testing.expectEqual(@as(u16, 0), cfg.reset_section.?.a);
+    try testing.expectEqual(@as(u16, 5), cfg.reset_section.?.b);
+    try testing.expectEqual(@as(u16, 70), cfg.override_val);
+
+    // Forbidden field rejected by Options.decodeNode before standard field matching
+    try testing.expectError(error.InvalidField, kdl.decodeSliceIntoOptions(Config, &cfg, testing.allocator, "forbidden 1\n", OverlayOpts));
+
+    // isParseError helper
+    try testing.expect(kdl.isParseError(error.UnexpectedToken));
+    try testing.expect(kdl.isParseError(error.MaxDepthExceeded));
+    try testing.expect(!kdl.isParseError(error.InvalidField));
+    try testing.expect(!kdl.isParseError(error.WrongValueType));
+}

@@ -1,6 +1,13 @@
 const std = @import("std");
 
 pub const ParseError = error{ UnexpectedToken, InvalidNumber, InvalidEscape, UnterminatedString, UnterminatedMultilineString, UnterminatedRawString, UnterminatedBlockComment, UnexpectedEof, InvalidCharacter, InvalidIdentifier, OutOfMemory, MultilineStringIndentError, InputTooLarge, MaxDepthExceeded };
+
+pub fn isParseError(err: anyerror) bool {
+    inline for (@typeInfo(ParseError).error_set.error_names.?) |name| {
+        if (err == @field(ParseError, name)) return true;
+    }
+    return false;
+}
 pub const ParseOptions = struct {
     max_depth: ?usize = null,
 };
@@ -1247,6 +1254,20 @@ pub fn decodeIntoOptions(comptime T: type, allocator: std.mem.Allocator, source:
     return .{ .value = val, .doc = doc };
 }
 
+/// Parses `source` without copying it and decodes into an existing `*T` in place.
+/// The temporary `Document` is freed before returning, so decoded fields must not borrow slices from `source`
+/// (use `decodeInto` / `decodeIntoOptions` when `T` contains `[]const u8` fields).
+pub fn decodeSliceInto(comptime T: type, out: *T, allocator: std.mem.Allocator, source: []const u8) !void {
+    return decodeSliceIntoOptions(T, out, allocator, source, DecodeOptions);
+}
+
+pub fn decodeSliceIntoOptions(comptime T: type, out: *T, allocator: std.mem.Allocator, source: []const u8, comptime Options: type) !void {
+    const max_depth: ?usize = if (comptime @hasDecl(Options, "max_depth")) Options.max_depth else null;
+    var doc = try parseCore(allocator, source, false, .{ .max_depth = max_depth });
+    defer doc.deinit();
+    try decodeNodesIntoOptions(T, out, doc.roots(), Options);
+}
+
 pub fn decodeNodeInto(comptime T: type, out: *T, node: Node) !void {
     return decodeNodeIntoOptions(T, out, node, DecodeOptions);
 }
@@ -1265,16 +1286,18 @@ pub fn decodeNodesIntoOptions(comptime T: type, out: *T, nodes: Nodes, comptime 
     while (it.next()) |node| {
         const name = node.name();
         var handled = false;
-        inline for (info.field_names, info.field_types) |fname, FT| {
-            if (comptime @typeInfo(FT) == .optional or isScalarType(FT) or isCustomScalar(FT, Options) or @typeInfo(FT) == .@"struct") {
-                if (!handled and nameMatches(fname, name, Options)) {
-                    try decodeField(FT, &@field(out.*, fname), node, Options);
-                    handled = true;
+        if (comptime @hasDecl(Options, "decodeNode")) handled = try Options.decodeNode(T, out, node);
+        if (!handled) {
+            inline for (info.field_names, info.field_types) |fname, FT| {
+                if (comptime @typeInfo(FT) == .optional or isScalarType(FT) or isCustomScalar(FT, Options) or @typeInfo(FT) == .@"struct") {
+                    if (!handled and nameMatches(fname, name, Options)) {
+                        try decodeField(FT, &@field(out.*, fname), node, Options);
+                        handled = true;
+                    }
                 }
             }
         }
         if (!handled and comptime @hasDecl(T, "decodeKdlNode")) handled = try T.decodeKdlNode(out, node);
-        if (!handled and comptime @hasDecl(Options, "decodeNode")) handled = try Options.decodeNode(T, out, node);
         if (!handled) return error.InvalidField;
     }
 }
@@ -1282,7 +1305,10 @@ pub fn decodeNodesIntoOptions(comptime T: type, out: *T, nodes: Nodes, comptime 
 fn decodeField(comptime T: type, out: *T, node: Node, comptime Options: type) !void {
     if (@typeInfo(T) == .optional) {
         const C = @typeInfo(T).optional.child;
-        var v: C = if (comptime @typeInfo(C) == .@"struct" and !isScalarType(C) and !isCustomScalar(C, Options)) .{} else undefined;
+        var v: C = if (comptime @typeInfo(C) == .@"struct" and !isScalarType(C) and !isCustomScalar(C, Options))
+            (out.* orelse .{})
+        else
+            undefined;
         try decodeField(C, &v, node, Options);
         out.* = v;
         return;
