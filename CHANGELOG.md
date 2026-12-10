@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.1 - 2026-12-10
+
+### Fixed
+
+- Fixed 32-bit compilation (`arm-linux-musleabihf`, `wasm32-freestanding`, etc.) by casting `v.payload` to `usize` when indexing `Tape.bigs`.
+- Fixed decoding optional custom scalar structs (and optional `TypedValue`) in `decodeIntoOptions` without requiring default field values.
+
 ## v0.2.0 - 2026-12-10
 
 - Parsing is 3.8–4.4x faster, formatting 3.4–3.8x faster and peak memory 4.8–5.3x lower on the 16–21 MB HTML-standard benchmarks; parsing a small config is ~4x faster.
