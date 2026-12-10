@@ -1,17 +1,19 @@
 const std = @import("std");
 
-pub const ParseError = error{ UnexpectedToken, InvalidNumber, InvalidEscape, UnterminatedString, UnterminatedMultilineString, UnterminatedRawString, UnterminatedBlockComment, UnexpectedEof, InvalidCharacter, InvalidIdentifier, OutOfMemory, MultilineStringIndentError };
+pub const ParseError = error{ UnexpectedToken, InvalidNumber, InvalidEscape, UnterminatedString, UnterminatedMultilineString, UnterminatedRawString, UnterminatedBlockComment, UnexpectedEof, InvalidCharacter, InvalidIdentifier, OutOfMemory, MultilineStringIndentError, InputTooLarge };
 pub const DecodeError = error{ InvalidField, WrongValueType, OutOfRange };
 pub const DecodeOptions = struct {};
 
+/// Decoded view of a KDL value. Strings borrow from the `Document`.
 pub const Value = union(enum) {
     string: []const u8,
-    integer: i128 align(8),
+    integer: i128,
     float: FloatValue,
     boolean: bool,
     null,
 
-    pub const FloatValue = struct { value: f64, raw: ?*const []const u8 = null, has_exponent: bool = false, has_decimal: bool = true };
+    /// `raw` keeps the source text of floats that do not survive an f64 roundtrip (e.g. `1e1000`).
+    pub const FloatValue = struct { value: f64, raw: ?[]const u8 = null, has_exponent: bool = false, has_decimal: bool = true };
 
     pub fn asString(self: Value) ?[]const u8 {
         return if (self == .string) self.string else null;
@@ -41,11 +43,8 @@ pub const Value = union(enum) {
     }
     pub fn format(self: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
-            .string => |s| try writeString(w, s),
-            .integer => |i| {
-                var b: [48]u8 = undefined;
-                try wSlice(w, std.fmt.bufPrint(&b, "{d}", .{i}) catch unreachable);
-            },
+            .string => |s| try wStr(w, s),
+            .integer => |i| try w.printInt(i, 10, .lower, .{}),
             .boolean => |b| try wSlice(w, if (b) "#true" else "#false"),
             .null => try wSlice(w, "#null"),
             .float => |fv| try formatFloat(w, fv),
@@ -65,73 +64,194 @@ pub const TypedValue = struct {
 
 pub const Property = struct { name: []const u8, value: TypedValue };
 
-pub const Node = struct {
-    type_annotation: ?[]const u8 = null,
-    name: []const u8,
-    arguments: []TypedValue = &.{},
-    properties: []Property = &.{},
-    children: []Node = &.{},
+// --- Flat tape representation ---
 
-    pub fn getArg(self: Node, index: usize) ?TypedValue {
-        return if (index < self.arguments.len) self.arguments[index] else null;
-    }
-    pub fn getProp(self: Node, name: []const u8) ?TypedValue {
-        var i = self.properties.len;
-        while (i > 0) : (i -= 1) if (std.mem.eql(u8, self.properties[i - 1].name, name)) return self.properties[i - 1].value;
-        return null;
-    }
-    pub fn getChild(self: Node, name: []const u8) ?*const Node {
-        for (self.children) |*c| if (std.mem.eql(u8, c.name, name)) return c;
-        return null;
-    }
-    pub fn getChildren(self: Node, name: []const u8, buf: []Node) []Node {
-        var n: usize = 0;
-        for (self.children) |c| if (n < buf.len and std.mem.eql(u8, c.name, name)) {
-            buf[n] = c;
-            n += 1;
-        };
-        return buf[0..n];
-    }
-    pub fn format(self: Node, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try self.writeIndent(w, 0);
-    }
-    fn writeIndent(self: Node, w: *std.Io.Writer, depth: usize) std.Io.Writer.Error!void {
-        try wSpaces(w, depth * 4);
-        if (self.type_annotation) |t| try wType(w, t);
-        try wStr(w, self.name);
-        for (self.arguments) |arg| {
-            try wByte(w, ' ');
-            if (arg.type_annotation == null and arg.value == .string) try wStr(w, arg.value.string) else try arg.format(w);
-        }
-        for (self.properties) |p| {
-            try wByte(w, ' ');
-            try wStr(w, p.name);
-            try wByte(w, '=');
-            if (p.value.type_annotation == null and p.value.value == .string) try wStr(w, p.value.value.string) else try p.value.format(w);
-        }
-        if (self.children.len == 0) return wByte(w, '\n');
-        try wSlice(w, " {\n");
-        for (self.children) |c| try c.writeIndent(w, depth + 1);
-        try wSpaces(w, depth * 4);
-        return wSlice(w, "}\n");
-    }
+/// String reference: a slice of the source, or (if `decoded`) of the document's unescaped-string buffer.
+pub const Str = packed struct(u64) {
+    off: u31,
+    decoded: bool = false,
+    len: u31,
+    /// Known to be a valid bare identifier (written without quoting checks).
+    bare: bool = false,
 };
 
+pub const Tag = enum(u8) { string, int, big_int, float, float_raw, true, false, null };
+
+/// 16-byte packed value. `payload` is a `Str` (string, float_raw), i64 (int), f64 (float) or index into `bigs` (big_int).
+/// `type_idx` is 1-based into `Tape.types` (0 = no annotation); `flags` bit0 = has_exponent, bit1 = has_decimal.
+pub const RawValue = struct { payload: u64 = 0, type_idx: u32 = 0, tag: Tag, flags: u8 = 0 };
+pub const RawProp = struct { name: Str, value: RawValue };
+/// Nodes are stored in preorder: children are `[index + 1, end)`, the next sibling is at `end`.
+pub const RawNode = struct { name: Str, type_idx: u32, args_start: u32, args_len: u32, props_start: u32, props_len: u32, end: u32 };
+
+/// Owns a parsed document. `Node` handles point at the heap-allocated `Tape`, so the
+/// `Document` itself may be moved or copied freely; handles stay valid until `deinit`.
 pub const Document = struct {
-    nodes: []Node,
+    tape: *const Tape,
+    slab: []align(8) u8,
     arena: std.heap.ArenaAllocator,
-    slab: []align(8) u8 = &.{},
 
     pub fn deinit(self: *Document) void {
         if (self.slab.len > 0) self.arena.child_allocator.free(self.slab);
         self.arena.deinit();
     }
-    pub fn getNode(self: Document, name: []const u8) ?*const Node {
-        for (self.nodes) |*n| if (std.mem.eql(u8, n.name, name)) return n;
-        return null;
+    /// Top-level nodes.
+    pub fn roots(self: *const Document) Nodes {
+        return self.tape.roots();
+    }
+    pub fn getNode(self: *const Document, name: []const u8) ?Node {
+        return self.tape.roots().find(name);
     }
     pub fn format(self: Document, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        for (self.nodes) |n| try n.writeIndent(w, 0);
+        return self.tape.format(w);
+    }
+};
+
+/// Flat preorder storage of a document (see `RawNode`).
+pub const Tape = struct {
+    src: []const u8,
+    nodes: []RawNode,
+    args: []RawValue,
+    props: []RawProp,
+    types: []Str,
+    bigs: []i128,
+    strs: []u8,
+
+    pub fn str(self: *const Tape, s: Str) []const u8 {
+        return (if (s.decoded) self.strs else self.src)[s.off..][0..s.len];
+    }
+    pub fn typeName(self: *const Tape, type_idx: u32) ?[]const u8 {
+        return if (type_idx == 0) null else self.str(self.types[type_idx - 1]);
+    }
+    pub fn value(self: *const Tape, v: RawValue) Value {
+        return switch (v.tag) {
+            .string => .{ .string = self.str(@bitCast(v.payload)) },
+            .int => .{ .integer = @as(i64, @bitCast(v.payload)) },
+            .big_int => .{ .integer = self.bigs[v.payload] },
+            .float => .{ .float = .{ .value = @bitCast(v.payload), .has_exponent = v.flags & 1 != 0, .has_decimal = v.flags & 2 != 0 } },
+            .float_raw => blk: {
+                const raw = self.str(@bitCast(v.payload));
+                var buf: [128]u8 = undefined;
+                const f = std.fmt.parseFloat(f64, Reader.stripUnderscores(raw, false, &buf) catch unreachable) catch unreachable;
+                break :blk .{ .float = .{ .value = f, .raw = raw, .has_exponent = v.flags & 1 != 0, .has_decimal = v.flags & 2 != 0 } };
+            },
+            .true => .{ .boolean = true },
+            .false => .{ .boolean = false },
+            .null => .null,
+        };
+    }
+    pub fn typed(self: *const Tape, v: RawValue) TypedValue {
+        return .{ .type_annotation = self.typeName(v.type_idx), .value = self.value(v) };
+    }
+    pub fn roots(self: *const Tape) Nodes {
+        return .{ .tape = self, .index = 0, .end = @intCast(self.nodes.len) };
+    }
+    fn format(self: *const Tape, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var i: u32 = 0;
+        while (i < self.nodes.len) : (i = self.nodes[i].end) try self.writeNode(w, i, 0);
+    }
+
+    fn writeNode(d: *const Tape, w: *std.Io.Writer, i: u32, depth: usize) std.Io.Writer.Error!void {
+        const n = d.nodes[i];
+        try wSpaces(w, depth * 4);
+        if (n.type_idx != 0) try wType(w, d.str(d.types[n.type_idx - 1]));
+        try d.writeStr(w, n.name);
+        for (d.args[n.args_start..][0..n.args_len]) |a| {
+            try wByte(w, ' ');
+            try d.writeValue(w, a);
+        }
+        for (d.props[n.props_start..][0..n.props_len]) |p| {
+            try wByte(w, ' ');
+            try d.writeStr(w, p.name);
+            try wByte(w, '=');
+            try d.writeValue(w, p.value);
+        }
+        if (n.end == i + 1) return wByte(w, '\n');
+        try wSlice(w, " {\n");
+        var c = i + 1;
+        while (c < n.end) : (c = d.nodes[c].end) try d.writeNode(w, c, depth + 1);
+        try wSpaces(w, depth * 4);
+        return wSlice(w, "}\n");
+    }
+    inline fn writeStr(d: *const Tape, w: *std.Io.Writer, s: Str) std.Io.Writer.Error!void {
+        return if (s.bare) wSlice(w, d.str(s)) else wStr(w, d.str(s));
+    }
+    inline fn writeValue(d: *const Tape, w: *std.Io.Writer, v: RawValue) std.Io.Writer.Error!void {
+        if (v.type_idx != 0) try wType(w, d.str(d.types[v.type_idx - 1]));
+        switch (v.tag) {
+            .string => try d.writeStr(w, @bitCast(v.payload)),
+            .int => try w.printInt(@as(i64, @bitCast(v.payload)), 10, .lower, .{}),
+            else => try d.value(v).format(w),
+        }
+    }
+};
+
+/// Lightweight handle to a node inside a `Document` (valid until the document is deinitialized).
+pub const Node = struct {
+    tape: *const Tape,
+    index: u32,
+
+    pub fn raw(self: Node) RawNode {
+        return self.tape.nodes[self.index];
+    }
+    pub fn name(self: Node) []const u8 {
+        return self.tape.str(self.raw().name);
+    }
+    pub fn typeAnnotation(self: Node) ?[]const u8 {
+        return self.tape.typeName(self.raw().type_idx);
+    }
+    pub fn argCount(self: Node) usize {
+        return self.raw().args_len;
+    }
+    pub fn getArg(self: Node, i: usize) ?TypedValue {
+        const n = self.raw();
+        return if (i < n.args_len) self.tape.typed(self.tape.args[n.args_start + i]) else null;
+    }
+    pub fn propCount(self: Node) usize {
+        return self.raw().props_len;
+    }
+    /// Properties are deduplicated at parse time (rightmost wins).
+    pub fn getPropAt(self: Node, i: usize) Property {
+        const p = self.tape.props[self.raw().props_start + i];
+        return .{ .name = self.tape.str(p.name), .value = self.tape.typed(p.value) };
+    }
+    pub fn getProp(self: Node, key: []const u8) ?TypedValue {
+        const n = self.raw();
+        for (self.tape.props[n.props_start..][0..n.props_len]) |p| if (std.mem.eql(u8, self.tape.str(p.name), key)) return self.tape.typed(p.value);
+        return null;
+    }
+    pub fn children(self: Node) Nodes {
+        return .{ .tape = self.tape, .index = self.index + 1, .end = self.raw().end };
+    }
+    pub fn getChild(self: Node, key: []const u8) ?Node {
+        return self.children().find(key);
+    }
+    pub fn format(self: Node, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.tape.writeNode(w, self.index, 0);
+    }
+};
+
+/// Iterator over sibling nodes.
+pub const Nodes = struct {
+    tape: *const Tape,
+    index: u32,
+    end: u32,
+
+    pub fn next(self: *Nodes) ?Node {
+        if (self.index >= self.end) return null;
+        defer self.index = self.tape.nodes[self.index].end;
+        return .{ .tape = self.tape, .index = self.index };
+    }
+    pub fn find(self: Nodes, key: []const u8) ?Node {
+        var it = self;
+        while (it.next()) |n| if (std.mem.eql(u8, n.name(), key)) return n;
+        return null;
+    }
+    pub fn count(self: Nodes) usize {
+        var it = self;
+        var n: usize = 0;
+        while (it.next()) |_| n += 1;
+        return n;
     }
 };
 
@@ -241,7 +361,7 @@ inline fn wType(w: *std.Io.Writer, t: []const u8) std.Io.Writer.Error!void {
 }
 
 fn formatFloat(w: *std.Io.Writer, fv: Value.FloatValue) std.Io.Writer.Error!void {
-    if (fv.raw) |r| return wSlice(w, r.*);
+    if (fv.raw) |r| return wSlice(w, r);
     if (std.math.isNan(fv.value)) return wSlice(w, "#nan");
     if (std.math.isPositiveInf(fv.value)) return wSlice(w, "#inf");
     if (std.math.isNegativeInf(fv.value)) return wSlice(w, "#-inf");
@@ -354,86 +474,113 @@ fn Slab(comptime T: type) type {
     return struct {
         buf: []T = &.{},
         len: usize = 0,
-        inline fn append(self: *@This(), aa: std.mem.Allocator, start: *usize, item: T) ParseError!void {
-            if (self.len < self.buf.len) {
-                self.buf[self.len] = item;
-                self.len += 1;
-                return;
-            }
-            return self.grow(aa, start, &.{item});
+
+        inline fn add(self: *@This(), aa: std.mem.Allocator, item: T) ParseError!void {
+            if (self.len == self.buf.len) try self.grow(aa, 1);
+            self.buf[self.len] = item;
+            self.len += 1;
         }
-        inline fn appendSlice(self: *@This(), aa: std.mem.Allocator, start: *usize, items: []const T) ParseError!void {
-            if (self.len + items.len <= self.buf.len) {
-                @memcpy(self.buf[self.len..][0..items.len], items);
-                self.len += items.len;
-                return;
-            }
-            return self.grow(aa, start, items);
+        inline fn appendSlice(self: *@This(), aa: std.mem.Allocator, items: []const T) ParseError!void {
+            try self.ensure(aa, items.len);
+            @memcpy(self.buf[self.len..][0..items.len], items);
+            self.len += items.len;
         }
-        fn grow(self: *@This(), aa: std.mem.Allocator, start: *usize, items: []const T) ParseError!void {
+        inline fn ensure(self: *@This(), aa: std.mem.Allocator, n: usize) ParseError!void {
+            if (self.len + n > self.buf.len) try self.grow(aa, n);
+        }
+        fn grow(self: *@This(), aa: std.mem.Allocator, n: usize) ParseError!void {
             @branchHint(.cold);
-            const cur = self.len - start.*;
-            const nb = try aa.alloc(T, @max(self.buf.len * 2, @max((cur + items.len) * 2, @as(usize, 64))));
-            if (cur > 0) @memcpy(nb[0..cur], self.buf[start.*..self.len]);
-            @memcpy(nb[cur..][0..items.len], items);
+            const nb = try aa.alloc(T, @max(self.buf.len * 2, self.len + n, 64));
+            @memcpy(nb[0..self.len], self.buf[0..self.len]);
             self.buf = nb;
-            start.* = 0;
-            self.len = cur + items.len;
+        }
+        fn slice(self: @This()) []T {
+            return self.buf[0..self.len];
         }
     };
 }
 
-pub fn parse(allocator: std.mem.Allocator, raw_source: []const u8) ParseError!Document {
-    return parseCore(allocator, raw_source, false);
+pub fn parse(allocator: std.mem.Allocator, source: []const u8) ParseError!Document {
+    return parseCore(allocator, source, false);
+}
+
+var empty_tape: Tape = .{ .src = "", .nodes = &.{}, .args = &.{}, .props = &.{}, .types = &.{}, .bigs = &.{}, .strs = &.{} };
+
+fn carve(comptime T: type, slab: []align(8) u8, off: *usize, n: usize) []T {
+    defer off.* += n * @sizeOf(T);
+    return @as([*]T, @ptrCast(@alignCast(slab.ptr + off.*)))[0..n];
 }
 
 fn parseCore(allocator: std.mem.Allocator, raw_source: []const u8, copy_source: bool) ParseError!Document {
+    if (raw_source.len >= 1 << 31) return error.InputTooLarge;
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
+    var r = Reader{ .src = raw_source, .aa = arena.allocator() };
     var slab: []align(8) u8 = &.{};
+    var tape: *Tape = &empty_tape;
     errdefer if (slab.len > 0) allocator.free(slab);
 
-    var src = raw_source;
-    var stack_nodes: [64]Node = undefined;
-    var r = Reader{ .src = src, .gpa = allocator, .aa = arena.allocator(), .scratch = .initBuffer(&stack_nodes), .scratch_stack = &stack_nodes };
-    defer if (r.scratch.items.ptr != @as([*]Node, &stack_nodes)) r.scratch.deinit(allocator);
-
     if (raw_source.len > 0) {
-        const small = raw_source.len < 4096;
-        const n_cap = if (small) @max(@as(usize, 8), raw_source.len / 16) else raw_source.len / 30;
-        const a_cap = if (small) @max(@as(usize, 8), raw_source.len / 18) else raw_source.len / 48;
-        const p_cap = if (small) @max(@as(usize, 4), raw_source.len / 48) else raw_source.len / 60;
-        const s_cap = if (small) 0 else raw_source.len / 4;
-        slab = try allocator.alignedAlloc(u8, .@"8", n_cap * @sizeOf(Node) + a_cap * @sizeOf(TypedValue) + p_cap * @sizeOf(Property) + s_cap + (if (copy_source) raw_source.len else 0));
+        // Capacity estimates; the arena absorbs any overflow.
+        const n = raw_source.len;
+        const nc = n / 26 + 4;
+        const ac = n / 48 + 4;
+        const pc = n / 64 + 4;
+        const sc = (n / 8 + 7) & ~@as(usize, 7);
+        slab = try allocator.alignedAlloc(u8, .@"8", @sizeOf(Tape) + nc * @sizeOf(RawNode) + ac * @sizeOf(RawValue) + pc * @sizeOf(RawProp) + sc + (if (copy_source) n else 0));
         var off: usize = 0;
-        r.node_slab.buf = @as([*]Node, @ptrCast(@alignCast(slab.ptr + off)))[0..n_cap];
-        off += n_cap * @sizeOf(Node);
-        r.arg_slab.buf = @as([*]TypedValue, @ptrCast(@alignCast(slab.ptr + off)))[0..a_cap];
-        off += a_cap * @sizeOf(TypedValue);
-        r.prop_slab.buf = @as([*]Property, @ptrCast(@alignCast(slab.ptr + off)))[0..p_cap];
-        off += p_cap * @sizeOf(Property);
-        r.str_slab.buf = slab[off .. off + s_cap];
+        tape = &carve(Tape, slab, &off, 1)[0];
+        r.nodes.buf = carve(RawNode, slab, &off, nc);
+        r.args.buf = carve(RawValue, slab, &off, ac);
+        r.props.buf = carve(RawProp, slab, &off, pc);
+        r.strs.buf = carve(u8, slab, &off, sc);
         if (copy_source) {
-            const dst = slab[off + s_cap ..][0..raw_source.len];
+            const dst = carve(u8, slab, &off, n);
             @memcpy(dst, raw_source);
-            src = dst;
+            r.src = dst;
         }
     }
-    r.src = if (std.mem.startsWith(u8, src, "\xEF\xBB\xBF")) src[3..] else src;
-    return .{ .nodes = try r.parseNodeList(false, false), .arena = arena, .slab = slab };
+    if (std.mem.startsWith(u8, r.src, "\xEF\xBB\xBF")) r.src = r.src[3..];
+    try r.parseNodes(false);
+    if (slab.len > 0) tape.* = .{ .src = r.src, .nodes = r.nodes.slice(), .args = r.args.slice(), .props = r.props.slice(), .types = r.types.slice(), .bigs = r.bigs.slice(), .strs = r.strs.slice() };
+    return .{ .tape = tape, .slab = slab, .arena = arena };
+}
+
+inline fn srcStr(start: usize, end: usize, bare: bool) Str {
+    return .{ .off = @intCast(start), .len = @intCast(end - start), .bare = bare };
+}
+
+inline fn strVal(s: Str) RawValue {
+    return .{ .tag = .string, .payload = @bitCast(s) };
 }
 
 const Reader = struct {
     src: []const u8,
     pos: usize = 0,
-    gpa: std.mem.Allocator,
     aa: std.mem.Allocator,
-    node_slab: Slab(Node) = .{},
-    arg_slab: Slab(TypedValue) = .{},
-    prop_slab: Slab(Property) = .{},
-    str_slab: Slab(u8) = .{},
-    scratch: std.ArrayList(Node),
-    scratch_stack: [*]Node,
+    nodes: Slab(RawNode) = .{},
+    args: Slab(RawValue) = .{},
+    props: Slab(RawProp) = .{},
+    types: Slab(Str) = .{},
+    bigs: Slab(i128) = .{},
+    strs: Slab(u8) = .{},
+
+    const Mark = [6]usize;
+    fn mark(self: *const Reader) Mark {
+        return .{ self.nodes.len, self.args.len, self.props.len, self.types.len, self.bigs.len, self.strs.len };
+    }
+    /// Slashdash: everything parsed since `m` is dropped by truncating the tape.
+    fn reset(self: *Reader, m: Mark) void {
+        self.nodes.len, self.args.len, self.props.len, self.types.len, self.bigs.len, self.strs.len = m;
+    }
+    fn str(self: *const Reader, s: Str) []const u8 {
+        return (if (s.decoded) self.strs.buf else self.src)[s.off..][0..s.len];
+    }
+    fn intVal(self: *Reader, v: i128) ParseError!RawValue {
+        if (std.math.cast(i64, v)) |small| return .{ .tag = .int, .payload = @bitCast(small) };
+        try self.bigs.add(self.aa, v);
+        return .{ .tag = .big_int, .payload = self.bigs.len - 1 };
+    }
 
     inline fn skipWs(self: *Reader, comptime allow_nl: bool) ParseError!bool {
         const s = self.src;
@@ -520,57 +667,34 @@ const Reader = struct {
         return error.UnterminatedBlockComment;
     }
 
-    fn parseNodeList(self: *Reader, in_block: bool, discard: bool) ParseError![]Node {
-        const base = self.scratch.items.len;
-        defer self.scratch.shrinkRetainingCapacity(base);
+    fn parseNodes(self: *Reader, in_block: bool) ParseError!void {
         while (true) {
             _ = try self.skipWs(true);
-            if (self.pos >= self.src.len) {
-                if (in_block) return error.UnexpectedToken;
-                break;
-            }
+            if (self.pos >= self.src.len) return if (in_block) error.UnexpectedToken else {};
             const c = self.src[self.pos];
-            if (in_block and c == '}') break;
+            if (in_block and c == '}') return;
             if (c == ';') return error.UnexpectedToken;
             if (c == '/' and self.pos + 1 < self.src.len and self.src[self.pos + 1] == '-') {
                 self.pos += 2;
                 _ = try self.skipWs(true);
-                try self.parseNode(null);
-                continue;
-            }
-            if (discard) {
-                try self.parseNode(null);
-            } else {
-                if (self.scratch.items.len == self.scratch.capacity) {
-                    if (self.scratch.items.ptr == self.scratch_stack) {
-                        var heap: std.ArrayList(Node) = try .initCapacity(self.gpa, 256);
-                        heap.appendSliceAssumeCapacity(self.scratch.items);
-                        self.scratch = heap;
-                    } else try self.scratch.ensureUnusedCapacity(self.gpa, 1);
-                }
-                const idx = self.scratch.items.len;
-                _ = self.scratch.addOneAssumeCapacity();
-                try self.parseNode(idx);
-            }
+                const m = self.mark();
+                try self.parseNode();
+                self.reset(m);
+            } else try self.parseNode();
         }
-        const count = self.scratch.items.len - base;
-        if (discard or count == 0) return &.{};
-        var dummy = self.node_slab.len;
-        try self.node_slab.appendSlice(self.aa, &dummy, self.scratch.items[base..]);
-        return self.node_slab.buf[self.node_slab.len - count .. self.node_slab.len];
     }
 
-    fn parseNode(self: *Reader, slot_idx: ?usize) ParseError!void {
-        const discard = slot_idx == null;
-        const type_ann = try self.parseOptType(discard);
-        const name = (try self.readToken(false, discard)).val.string;
-        var args_start = self.arg_slab.len;
-        var props_start = self.prop_slab.len;
-        var args_sl: []TypedValue = &.{};
-        var props_sl: []Property = &.{};
-        var children: []Node = &.{};
-        var in_children = false;
-        var has_actual = false;
+    fn parseNode(self: *Reader) ParseError!void {
+        const type_idx = try self.parseOptType();
+        const name: Str = @bitCast((try self.readToken(false)).payload);
+        const idx = self.nodes.len;
+        try self.nodes.add(self.aa, undefined);
+        const args_start = self.args.len;
+        const props_start = self.props.len;
+        var args_len: usize = 0;
+        var props_len: usize = 0;
+        var entries_done = false;
+        var has_children = false;
         var cached_ws: ?bool = null;
 
         while (true) {
@@ -595,16 +719,16 @@ const Reader = struct {
                 _ = try self.skipWs(true);
             }
             if (self.pos < self.src.len and self.src[self.pos] == '{') {
-                if (!is_sd and has_actual) return error.UnexpectedToken;
-                if (!in_children and !discard) {
-                    args_sl = self.arg_slab.buf[args_start..self.arg_slab.len];
-                    props_sl = self.prop_slab.buf[props_start..self.prop_slab.len];
+                if (!is_sd and has_children) return error.UnexpectedToken;
+                if (!entries_done) {
+                    args_len = self.args.len - args_start;
+                    props_len = self.dedupProps(props_start);
                 }
-                in_children = true;
-                if (!is_sd) has_actual = true;
+                entries_done = true;
                 self.pos += 1;
-                const parsed = try self.parseNodeList(true, discard or is_sd);
-                if (!is_sd) children = parsed;
+                const m = self.mark();
+                try self.parseNodes(true);
+                if (is_sd) self.reset(m) else has_children = true;
                 self.pos += 1;
                 if (self.pos < self.src.len and (self.src[self.pos] == '\n' or self.src[self.pos] == ';')) {
                     self.pos += 1;
@@ -612,86 +736,101 @@ const Reader = struct {
                 }
                 continue;
             }
-            if (in_children or (!is_sd and !had_ws)) return error.UnexpectedToken;
-            cached_ws = try self.parseEntry(&args_start, &props_start, discard or is_sd);
+            if (entries_done or (!is_sd and !had_ws)) return error.UnexpectedToken;
+            if (is_sd) {
+                const m = self.mark();
+                cached_ws = try self.parseEntry();
+                self.reset(m);
+            } else cached_ws = try self.parseEntry();
         }
-        if (slot_idx) |idx| {
-            if (!in_children) {
-                args_sl = self.arg_slab.buf[args_start..self.arg_slab.len];
-                props_sl = self.prop_slab.buf[props_start..self.prop_slab.len];
-            }
-            self.scratch.items[idx] = .{ .type_annotation = type_ann, .name = name, .arguments = args_sl, .properties = props_sl, .children = children };
+        if (!entries_done) {
+            args_len = self.args.len - args_start;
+            props_len = self.dedupProps(props_start);
         }
+        self.nodes.buf[idx] = .{ .name = name, .type_idx = type_idx, .args_start = @intCast(args_start), .args_len = @intCast(args_len), .props_start = @intCast(props_start), .props_len = @intCast(props_len), .end = @intCast(self.nodes.len) };
     }
 
-    inline fn parseOptType(self: *Reader, discard: bool) ParseError!?[]const u8 {
-        if (self.pos >= self.src.len or self.src[self.pos] != '(') return null;
+    /// Drops duplicate properties of the current node (rightmost wins); returns the remaining count.
+    inline fn dedupProps(self: *Reader, props_start: usize) usize {
+        const ps = self.props.buf[props_start..self.props.len];
+        if (ps.len < 2) return ps.len;
+        return self.dedupSlow(ps, props_start);
+    }
+    fn dedupSlow(self: *Reader, ps: []RawProp, props_start: usize) usize {
+        var kept: usize = 0;
+        outer: for (ps, 0..) |p, i| {
+            for (ps[i + 1 ..]) |q| if (q.name.len == p.name.len and std.mem.eql(u8, self.str(q.name), self.str(p.name))) continue :outer;
+            ps[kept] = p;
+            kept += 1;
+        }
+        self.props.len = props_start + kept;
+        return kept;
+    }
+
+    inline fn parseOptType(self: *Reader) ParseError!u32 {
+        if (self.pos >= self.src.len or self.src[self.pos] != '(') return 0;
         self.pos += 1;
         _ = try self.skipWs(false);
-        const t = (try self.readToken(false, discard)).val.string;
+        try self.types.add(self.aa, @bitCast((try self.readToken(false)).payload));
         _ = try self.skipWs(false);
         if (self.pos >= self.src.len or self.src[self.pos] != ')') return error.UnexpectedToken;
         self.pos += 1;
         _ = try self.skipWs(false);
-        return t;
+        return @intCast(self.types.len);
     }
 
-    inline fn parseEntry(self: *Reader, args_start: *usize, props_start: *usize, discard: bool) ParseError!?bool {
-        const type_ann = try self.parseOptType(discard);
-        const tok = try self.readToken(true, discard);
+    inline fn parseEntry(self: *Reader) ParseError!?bool {
+        const type_idx = try self.parseOptType();
+        var tok = try self.readToken(true);
         var next_ws: ?bool = null;
-        if (tok.is_str and self.pos < self.src.len) {
+        if (tok.tag == .string and self.pos < self.src.len) {
             const nc = self.src[self.pos];
             if (nc != '=' and nc != '\n' and nc != ';' and nc != '}' and nc != '{') next_ws = try self.skipWs(false);
             if (self.pos < self.src.len and self.src[self.pos] == '=') {
-                if (type_ann != null) return error.UnexpectedToken;
+                if (type_idx != 0) return error.UnexpectedToken;
                 self.pos += 1;
                 _ = try self.skipWs(false);
-                const val = TypedValue{ .type_annotation = try self.parseOptType(discard), .value = (try self.readToken(true, discard)).val };
-                if (!discard) {
-                    const existing = self.prop_slab.buf[props_start.*..self.prop_slab.len];
-                    for (existing, 0..) |ep, idx| if (ep.name.len == tok.val.string.len and std.mem.eql(u8, ep.name, tok.val.string)) {
-                        std.mem.copyForwards(Property, existing[idx .. existing.len - 1], existing[idx + 1 ..]);
-                        existing[existing.len - 1] = .{ .name = tok.val.string, .value = val };
-                        return null;
-                    };
-                    try self.prop_slab.append(self.aa, props_start, .{ .name = tok.val.string, .value = val });
-                }
+                const vt = try self.parseOptType();
+                var val = try self.readToken(true);
+                val.type_idx = vt;
+                try self.props.add(self.aa, .{ .name = @bitCast(tok.payload), .value = val });
                 return null;
             }
             if (nc == '\n' or nc == ';' or nc == '}' or nc == '{') next_ws = false;
         }
-        if (!discard) try self.arg_slab.append(self.aa, args_start, .{ .type_annotation = type_ann, .value = tok.val });
+        tok.type_idx = type_idx;
+        try self.args.add(self.aa, tok);
         return next_ws;
     }
 
-    inline fn readToken(self: *Reader, comptime allow_value: bool, discard: bool) ParseError!struct { val: Value, is_str: bool } {
+    inline fn readToken(self: *Reader, comptime allow_value: bool) ParseError!RawValue {
         if (self.pos >= self.src.len) return error.UnexpectedToken;
         const c = self.src[self.pos];
-        if (c == '"') return .{ .val = .{ .string = try self.readQuoted(discard) }, .is_str = true };
+        if (c == '"') return strVal(try self.readQuoted());
         if ((CHAR[c] & (F_IDENT | F_UTF8)) != 0) {
+            const start = self.pos;
             const word = try self.scanWord();
             if ((CHAR[c] & F_SAFE) == 0 and isReservedOrNumeric(word)) {
                 if (allow_value and (c == '+' or c == '-' or c == '.' or (c >= '0' and c <= '9')))
-                    return .{ .val = try self.parseNumber(word, discard), .is_str = false };
+                    return self.parseNumber(word, start);
                 return error.UnexpectedToken;
             }
             if (c == 'r' and self.pos < self.src.len and self.src[self.pos] == '"') return error.UnexpectedToken;
-            return .{ .val = .{ .string = word }, .is_str = true };
+            return strVal(srcStr(start, self.pos, true));
         }
         if (c == '#') {
             var hc: usize = 0;
             while (self.pos + hc < self.src.len and self.src[self.pos + hc] == '#') hc += 1;
             if (self.pos + hc < self.src.len and self.src[self.pos + hc] == '"') {
                 if (self.pos + hc + 2 < self.src.len and self.src[self.pos + hc + 1] == '"' and self.src[self.pos + hc + 2] == '"')
-                    return .{ .val = .{ .string = try self.readMultiline(hc, true, discard) }, .is_str = true };
+                    return strVal(try self.readMultiline(hc, true));
                 self.pos += hc + 1;
                 const start = self.pos;
                 while (self.pos < self.src.len) : (self.pos += 1) {
                     if (self.src[self.pos] == '"' and self.pos + 1 + hc <= self.src.len and std.mem.allEqual(u8, self.src[self.pos + 1 ..][0..hc], '#')) {
-                        const inner = self.src[start..self.pos];
+                        const s = srcStr(start, self.pos, false);
                         self.pos += 1 + hc;
-                        return .{ .val = .{ .string = inner }, .is_str = true };
+                        return strVal(s);
                     }
                     if (nlLen(self.src[self.pos..]) != 0) return error.UnterminatedRawString;
                     if (isBadByte(self.src[self.pos..])) return error.InvalidCharacter;
@@ -701,8 +840,15 @@ const Reader = struct {
             if (!allow_value or hc != 1) return error.UnexpectedToken;
             self.pos += 1;
             const kw = try self.scanWord();
-            const kws = .{ .{ "true", Value{ .boolean = true } }, .{ "false", Value{ .boolean = false } }, .{ "null", Value.null }, .{ "inf", Value{ .float = .{ .value = std.math.inf(f64) } } }, .{ "-inf", Value{ .float = .{ .value = -std.math.inf(f64) } } }, .{ "nan", Value{ .float = .{ .value = std.math.nan(f64) } } } };
-            inline for (kws) |pair| if (std.mem.eql(u8, kw, pair[0])) return .{ .val = pair[1], .is_str = false };
+            const kws = .{
+                .{ "true", RawValue{ .tag = .true } },
+                .{ "false", RawValue{ .tag = .false } },
+                .{ "null", RawValue{ .tag = .null } },
+                .{ "inf", RawValue{ .tag = .float, .payload = @bitCast(std.math.inf(f64)), .flags = 2 } },
+                .{ "-inf", RawValue{ .tag = .float, .payload = @bitCast(-std.math.inf(f64)), .flags = 2 } },
+                .{ "nan", RawValue{ .tag = .float, .payload = @bitCast(std.math.nan(f64)), .flags = 2 } },
+            };
+            inline for (kws) |pair| if (std.mem.eql(u8, kw, pair[0])) return pair[1];
         }
         return error.UnexpectedToken;
     }
@@ -727,16 +873,12 @@ const Reader = struct {
         return if (i > start) s[start..i] else error.UnexpectedToken;
     }
 
-    fn readQuoted(self: *Reader, discard: bool) ParseError![]const u8 {
+    fn readQuoted(self: *Reader) ParseError!Str {
         const s = self.src;
-        if (self.pos + 2 < s.len and s[self.pos + 1] == '"' and s[self.pos + 2] == '"') return self.readMultiline(0, false, discard);
+        if (self.pos + 2 < s.len and s[self.pos + 1] == '"' and s[self.pos + 2] == '"') return self.readMultiline(0, false);
         var i = self.pos + 1;
-        if (i < s.len and s[i] == '"') {
-            self.pos = i + 1;
-            return "";
-        }
         const start = i;
-        var out_start = self.str_slab.len;
+        const out_start = self.strs.len;
         var seg = start;
         var esc = false;
         while (true) {
@@ -754,21 +896,16 @@ const Reader = struct {
             const c = s[i];
             if (c == '"') {
                 self.pos = i + 1;
-                if (!esc) return s[start..i];
-                if (!discard and i > seg) try self.str_slab.appendSlice(self.aa, &out_start, s[seg..i]);
-                if (discard) {
-                    self.str_slab.len = out_start;
-                    return "";
-                }
-                return self.str_slab.buf[out_start..self.str_slab.len];
+                if (!esc) return srcStr(start, i, false);
+                try self.strs.appendSlice(self.aa, s[seg..i]);
+                return .{ .off = @intCast(out_start), .decoded = true, .len = @intCast(self.strs.len - out_start) };
             }
             if (c == '\\') {
-                if (!discard and i > seg) try self.str_slab.appendSlice(self.aa, &out_start, s[seg..i]);
+                try self.strs.appendSlice(self.aa, s[seg..i]);
                 esc = true;
                 i += 1;
                 var tmp: [4]u8 = undefined;
-                const dec = try decodeEscape(s, &i, &tmp);
-                if (!discard and dec.len == 1) try self.str_slab.append(self.aa, &out_start, dec[0]) else if (!discard and dec.len > 1) try self.str_slab.appendSlice(self.aa, &out_start, dec);
+                try self.strs.appendSlice(self.aa, try decodeEscape(s, &i, &tmp));
                 seg = i;
                 continue;
             }
@@ -815,8 +952,7 @@ const Reader = struct {
         idx.* = i;
         return &.{};
     }
-
-    fn readMultiline(self: *Reader, hc: usize, raw: bool, discard: bool) ParseError![]const u8 {
+    fn readMultiline(self: *Reader, hc: usize, raw: bool) ParseError!Str {
         @branchHint(.cold);
         const s = self.src;
         const err = if (raw) error.UnterminatedRawString else error.UnterminatedMultilineString;
@@ -864,10 +1000,11 @@ const Reader = struct {
             }
             return error.MultilineStringIndentError;
         }
-        if (last_line == 0) return "";
+        if (last_line == 0) return .{ .off = 0, .len = 0 };
         const content_end = if (last_line >= 2 and body[last_line - 2] == '\r' and body[last_line - 1] == '\n') last_line - 2 else if (last_line >= 3 and utf8Info(body[last_line - 3 .. last_line]).kind == .nl) last_line - 3 else if (last_line >= 2 and utf8Info(body[last_line - 2 .. last_line]).kind == .nl) last_line - 2 else last_line - 1;
 
-        const out = try self.aa.alloc(u8, body.len);
+        try self.strs.ensure(self.aa, body.len);
+        const out = self.strs.buf[self.strs.len..];
         var out_len: usize = 0;
         i = 0;
         var line_idx: usize = 0;
@@ -906,9 +1043,10 @@ const Reader = struct {
             if (out_len == after) out_len = before else if (!has_prefix) return error.MultilineStringIndentError;
             if (hit_end) break;
         }
-        return if (discard) "" else out[0..out_len];
+        const off = self.strs.len;
+        self.strs.len += out_len;
+        return .{ .off = @intCast(off), .decoded = true, .len = @intCast(out_len) };
     }
-
     fn stripUnderscores(src: []const u8, neg: bool, buf: *[128]u8) ParseError![]const u8 {
         var n: usize = 0;
         if (neg) {
@@ -923,7 +1061,7 @@ const Reader = struct {
         return buf[0..n];
     }
 
-    fn parseNumber(self: *Reader, word: []const u8, discard: bool) ParseError!Value {
+    fn parseNumber(self: *Reader, word: []const u8, start: usize) ParseError!RawValue {
         var i: usize = if (word[0] == '-' or word[0] == '+') 1 else 0;
         const neg = word[0] == '-';
         if (i >= word.len) return error.InvalidNumber;
@@ -938,7 +1076,7 @@ const Reader = struct {
             if (base != 0) {
                 i += 2;
                 if (i >= word.len or word[i] == '_') return error.InvalidNumber;
-                return .{ .integer = std.fmt.parseInt(i128, try stripUnderscores(word[i..], neg, &clean), base) catch return error.InvalidNumber };
+                return self.intVal(std.fmt.parseInt(i128, try stripUnderscores(word[i..], neg, &clean), base) catch return error.InvalidNumber);
             }
         }
         if (word[i] < '0' or word[i] > '9') return error.InvalidNumber;
@@ -972,37 +1110,36 @@ const Reader = struct {
             if (ed == 0) return error.InvalidNumber;
         }
         if (i != word.len) return error.InvalidNumber;
-        if (!has_dot and !has_exp and digits <= 18) return .{ .integer = if (neg) -@as(i128, @intCast(fast)) else @intCast(fast) };
+        if (!has_dot and !has_exp and digits <= 18) return .{ .tag = .int, .payload = @bitCast(if (neg) -@as(i64, @intCast(fast)) else @as(i64, @intCast(fast))) };
         if (has_dot and !has_exp and digits <= 15 and frac <= 9) {
             const p10 = [_]f64{ 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9 };
             const fv = @as(f64, @floatFromInt(fast)) / p10[frac];
-            return .{ .float = .{ .value = if (neg) -fv else fv, .has_exponent = false, .has_decimal = true } };
+            return .{ .tag = .float, .payload = @bitCast(if (neg) -fv else fv), .flags = 2 };
         }
         const stripped = try stripUnderscores(word, false, &clean);
-        if (!has_dot and !has_exp) return .{ .integer = std.fmt.parseInt(i128, stripped, 10) catch return error.InvalidNumber };
+        if (!has_dot and !has_exp) return self.intVal(std.fmt.parseInt(i128, stripped, 10) catch return error.InvalidNumber);
         const f = std.fmt.parseFloat(f64, stripped) catch return error.InvalidNumber;
-        var raw_ptr: ?*const []const u8 = null;
-        if (!discard and (std.math.isInf(f) or (f == 0 and has_exp)) and !std.mem.eql(u8, stripped, "0.0")) {
-            const p = try self.aa.create([]const u8);
-            p.* = word;
-            raw_ptr = p;
-        }
-        return .{ .float = .{ .value = f, .raw = raw_ptr, .has_exponent = has_exp, .has_decimal = has_dot } };
+        const flags: u8 = @as(u8, @intFromBool(has_exp)) | @as(u8, @intFromBool(has_dot)) << 1;
+        if ((std.math.isInf(f) or (f == 0 and has_exp)) and !std.mem.eql(u8, stripped, "0.0"))
+            return .{ .tag = .float_raw, .payload = @bitCast(srcStr(start, start + word.len, false)), .flags = flags };
+        return .{ .tag = .float, .payload = @bitCast(f), .flags = flags };
     }
 };
 
 // --- Node scalar accessors & struct decode/encode ---
 
-pub fn nodeScalar(node: *const Node) DecodeError!TypedValue {
-    return if (node.arguments.len == 1 and node.properties.len == 0 and node.children.len == 0) node.arguments[0] else error.WrongValueType;
+pub fn nodeScalar(node: Node) DecodeError!TypedValue {
+    const n = node.raw();
+    if (n.args_len != 1 or n.props_len != 0 or n.end != node.index + 1) return error.WrongValueType;
+    return node.tape.typed(node.tape.args[n.args_start]);
 }
-pub fn nodeString(node: *const Node) DecodeError![]const u8 {
+pub fn nodeString(node: Node) DecodeError![]const u8 {
     return (try nodeScalar(node)).value.asString() orelse error.WrongValueType;
 }
-pub fn nodeBool(node: *const Node) DecodeError!bool {
+pub fn nodeBool(node: Node) DecodeError!bool {
     return (try nodeScalar(node)).value.asBool() orelse error.WrongValueType;
 }
-pub fn nodeInt(node: *const Node) DecodeError!i128 {
+pub fn nodeInt(node: Node) DecodeError!i128 {
     return switch ((try nodeScalar(node)).value) {
         .integer => |i| i,
         else => error.WrongValueType,
@@ -1027,21 +1164,23 @@ pub fn decodeIntoOptions(comptime T: type, allocator: std.mem.Allocator, source:
     var doc = try parseCore(allocator, source, true);
     errdefer doc.deinit();
     var val: T = .{};
-    try decodeNodesIntoOptions(T, &val, doc.nodes, Options);
+    try decodeNodesIntoOptions(T, &val, doc.roots(), Options);
     return .{ .value = val, .doc = doc };
 }
 
-pub fn decodeNodesInto(comptime T: type, out: *T, nodes: []const Node) !void {
+pub fn decodeNodesInto(comptime T: type, out: *T, nodes: Nodes) !void {
     return decodeNodesIntoOptions(T, out, nodes, DecodeOptions);
 }
 
-pub fn decodeNodesIntoOptions(comptime T: type, out: *T, nodes: []const Node, comptime Options: type) !void {
+pub fn decodeNodesIntoOptions(comptime T: type, out: *T, nodes: Nodes, comptime Options: type) !void {
     const info = @typeInfo(T).@"struct";
-    for (nodes) |*node| {
+    var it = nodes;
+    while (it.next()) |node| {
+        const name = node.name();
         var handled = false;
         inline for (info.field_names, info.field_types) |fname, FT| {
             if (comptime @typeInfo(FT) == .optional or isScalarType(FT) or @typeInfo(FT) == .@"struct") {
-                if (!handled and nameMatches(fname, node.name, Options)) {
+                if (!handled and nameMatches(fname, name, Options)) {
                     try decodeField(FT, &@field(out.*, fname), node, Options);
                     handled = true;
                 }
@@ -1053,7 +1192,7 @@ pub fn decodeNodesIntoOptions(comptime T: type, out: *T, nodes: []const Node, co
     }
 }
 
-fn decodeField(comptime T: type, out: *T, node: *const Node, comptime Options: type) !void {
+fn decodeField(comptime T: type, out: *T, node: Node, comptime Options: type) !void {
     if (@typeInfo(T) == .optional) {
         const C = @typeInfo(T).optional.child;
         var v: C = if (@typeInfo(C) == .@"struct") .{} else undefined;
@@ -1091,8 +1230,9 @@ fn decodeField(comptime T: type, out: *T, node: *const Node, comptime Options: t
         return;
     }
     if (comptime @typeInfo(T) == .@"struct") {
-        if (node.arguments.len != 0 or node.properties.len != 0) return error.WrongValueType;
-        return decodeNodesIntoOptions(T, out, node.children, Options);
+        const n = node.raw();
+        if (n.args_len != 0 or n.props_len != 0) return error.WrongValueType;
+        return decodeNodesIntoOptions(T, out, node.children(), Options);
     }
     @compileError("unsupported KDL decode field type: " ++ @typeName(T));
 }

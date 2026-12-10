@@ -12,7 +12,7 @@ A [KDL Document Language](https://kdl.dev) v2 parser written in Zig.
   - Node children blocks
   - Comments (line, block, slashdash)
   - Line continuations
-- Memory-efficient arena-based allocation
+- Flat preorder tape: one up-front allocation, ~2x the input size in memory
 - Zero dependencies beyond Zig standard library
 
 ## Status
@@ -54,7 +54,7 @@ pub fn main() !void {
 
     // Access nodes
     if (doc.getNode("name")) |node| {
-        std.debug.print("Name: {s}\n", .{node.arguments[0].value.asString().?});
+        std.debug.print("Name: {s}\n", .{node.getArg(0).?.value.asString().?});
     }
 }
 ```
@@ -120,11 +120,12 @@ defer doc.deinit();
 
 // Access database config
 const db = doc.getNode("database").?;
-for (db.children) |child| {
-    std.debug.print("{s}: ", .{child.name});
-    if (child.arguments.len > 0) {
+var it = db.children();
+while (it.next()) |child| {
+    std.debug.print("{s}: ", .{child.name()});
+    if (child.getArg(0)) |arg| {
         // Print the first argument
-        switch (child.arguments[0].value) {
+        switch (arg.value) {
             .string => |s| std.debug.print("{s}\n", .{s}),
             .integer => |i| std.debug.print("{d}\n", .{i}),
             .boolean => |b| std.debug.print("{}\n", .{b}),
@@ -144,7 +145,7 @@ const source =
 var doc = try kdl.parse(allocator, source);
 defer doc.deinit();
 
-const node = doc.nodes[0];
+const node = doc.getNode("node").?;
 
 // Access arguments by index
 const arg0 = node.getArg(0).?.value.asString().?;  // "arg1"
@@ -167,15 +168,15 @@ var doc = try kdl.parse(allocator, source);
 defer doc.deinit();
 
 // Access type annotations on values
-const val = doc.nodes[0].arguments[0];
+const val = doc.getNode("node").?.getArg(0).?;
 std.debug.print("Type: {s}, Value: {d}\n", .{
     val.type_annotation.?,  // "u8"
     val.value.asInt().?,    // 255
 });
 
 // Access type annotations on nodes
-const warning = doc.nodes[1];
-std.debug.print("Node type: {s}\n", .{warning.type_annotation.?}); // "important"
+const warning = doc.getNode("warning").?;
+std.debug.print("Node type: {s}\n", .{warning.typeAnnotation().?}); // "important"
 ```
 
 ### Nested Children
@@ -205,8 +206,9 @@ const pkg = doc.getNode("package").?;
 
 // Get nested children
 if (pkg.getChild("dependencies")) |deps| {
-    for (deps.children) |lib| {
-        const name = lib.arguments[0].value.asString().?;
+    var libs = deps.children();
+    while (libs.next()) |lib| {
+        const name = lib.getArg(0).?.value.asString().?;
         const version = lib.getProp("version").?.value.asString().?;
         std.debug.print("  {s}: {s}\n", .{name, version});
     }
@@ -232,11 +234,12 @@ var doc = try kdl.parse(allocator, source);
 defer doc.deinit();
 
 const numbers = doc.getNode("numbers").?;
-for (numbers.children) |child| {
-    const val = child.arguments[0].value;
+var nums = numbers.children();
+while (nums.next()) |child| {
+    const val = child.getArg(0).?.value;
     switch (val) {
-        .integer => |i| std.debug.print("{s}: {d}\n", .{child.name, i}),
-        .float => |f| std.debug.print("{s}: {d}\n", .{child.name, f.value}),
+        .integer => |i| std.debug.print("{s}: {d}\n", .{child.name(), i}),
+        .float => |f| std.debug.print("{s}: {d}\n", .{child.name(), f.value}),
         else => {},
     }
 }
@@ -267,10 +270,10 @@ const source =
 var doc = try kdl.parse(allocator, source);
 defer doc.deinit();
 
-const path = doc.getNode("path").?.arguments[0].value.asString().?;
+const path = doc.getNode("path").?.getArg(0).?.value.asString().?;
 // path = "C:\Users\name" (backslash preserved)
 
-const desc = doc.getNode("description").?.arguments[0].value.asString().?;
+const desc = doc.getNode("description").?.getArg(0).?.value.asString().?;
 // desc = "This is a multiline string.\nLeading whitespace is dedented."
 ```
 
@@ -293,11 +296,18 @@ std.debug.print("{s}\n", .{output.written()});
 
 | Type | Description |
 |------|-------------|
-| `Document` | Root container holding all top-level nodes |
-| `Node` | A KDL node with name, arguments, properties, and children |
-| `TypedValue` | A value with optional type annotation |
-| `Value` | Union of string, integer (i128), float, boolean, or null |
-| `Property` | A name-value pair |
+| `Document` | Owns the parsed document; `doc.tape` is the flat preorder `Tape` (`nodes`, `args`, `props`, decoded `strs`) |
+| `Node` | Lightweight handle (`tape` + `index`) to a node |
+| `Nodes` | Iterator over sibling nodes (`roots()`, `children()`) |
+| `TypedValue` | A value with optional type annotation (decoded view) |
+| `Value` | Union of string, integer (i128), float, boolean, or null (decoded view) |
+| `Property` | A name-value pair (decoded view) |
+| `RawNode` / `RawValue` / `RawProp` / `Str` | Low-level 32/16/24/8-byte tape records |
+
+Nodes are stored in preorder: a node's children are `nodes[index + 1 .. end]` and its
+next sibling is at `end`. Slashdashed content is dropped by truncating the tape, and
+duplicate properties are removed at parse time (rightmost wins). `Node` handles point
+at the heap-allocated tape, so the `Document` may be moved freely; handles stay valid until `deinit()`.
 
 ### Parsing
 
@@ -309,17 +319,28 @@ pub fn parse(allocator: Allocator, source: []const u8) ParseError!Document
 
 ```zig
 pub fn deinit(self: *Document) void
-pub fn getNode(self: Document, name: []const u8) ?*const Node
+pub fn roots(self: *const Document) Nodes
+pub fn getNode(self: *const Document, name: []const u8) ?Node
 pub fn format(self: Document, writer: *std.Io.Writer) std.Io.Writer.Error!void
 ```
 
 ### Node Methods
 
 ```zig
+pub fn name(self: Node) []const u8
+pub fn typeAnnotation(self: Node) ?[]const u8
+pub fn argCount(self: Node) usize
 pub fn getArg(self: Node, index: usize) ?TypedValue
-pub fn getProp(self: Node, name: []const u8) ?TypedValue  // Returns rightmost
-pub fn getChild(self: Node, name: []const u8) ?*const Node
-pub fn getChildren(self: Node, name: []const u8, buf: []Node) []Node
+pub fn propCount(self: Node) usize
+pub fn getPropAt(self: Node, index: usize) Property
+pub fn getProp(self: Node, name: []const u8) ?TypedValue  // Duplicates resolved: rightmost wins
+pub fn children(self: Node) Nodes
+pub fn getChild(self: Node, name: []const u8) ?Node
+
+// Nodes iterator
+pub fn next(self: *Nodes) ?Node
+pub fn find(self: Nodes, name: []const u8) ?Node
+pub fn count(self: Nodes) usize
 ```
 
 ### Value Methods
@@ -335,19 +356,18 @@ pub fn isNull(self: Value) bool
 
 ## Performance
 
-The parser is optimized for minimal allocations - identifiers, raw strings, and quoted strings without escapes are returned as slices into the source (zero-copy). This means **the source string must outlive the Document**.
+Parsing builds a flat preorder tape with a single up-front allocation. Identifiers, raw
+strings and quoted strings without escapes are stored as offsets into the source
+(zero-copy), so **the source string must outlive the Document** (`decodeInto` keeps its
+own copy). Escaped and multiline strings are decoded into one shared buffer.
 
-Allocator choice significantly impacts performance:
+Measured with `-OReleaseFast` on Apple Silicon against the pre-tape implementation:
 
-| Allocator | Time per parse | Notes |
-|-----------|---------------|-------|
-| General-purpose allocator (now `std.heap.DebugAllocator`) | ~7.8 µs | Safe, good for debugging |
-| `std.heap.page_allocator` | ~3.1 µs | Simple, no cleanup needed |
-| `std.heap.c_allocator` | ~0.7 µs | Fastest, requires libc |
-
-*Benchmarked on Apple M1, parsing a typical 150-byte config with 6 nodes.*
-
-For performance-critical applications, use `c_allocator` or a custom arena/pool allocator.
+| Input | parse | format | peak memory |
+|-------|-------|--------|-------------|
+| `html-standard.kdl` (21 MB) | 104 → 27 ms | 77 → 23 ms | 199 → 41 MB |
+| `html-standard-compact.kdl` (16 MB) | 91 → 20 ms | 57 → 15 ms | 167 → 32 MB |
+| 449-byte config | 3.2 → 0.78 µs | — | — |
 
 ## Building
 

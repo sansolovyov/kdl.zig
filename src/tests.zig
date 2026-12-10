@@ -61,23 +61,39 @@ test "helpers, value conversions, and complex document" {
     );
     defer doc.deinit();
 
-    try testing.expectEqual(@as(usize, 5), doc.nodes.len);
+    try testing.expectEqual(@as(usize, 5), doc.roots().count());
+    try testing.expectEqual(@as(usize, 8), doc.tape.nodes.len); // flat preorder tape
     try testing.expectEqualStrings("Hello, World", doc.getNode("title").?.getArg(0).?.value.asString().?);
     const author = doc.getNode("author").?;
     try testing.expectEqualStrings("a@b.c", author.getProp("email").?.value.asString().?);
     try testing.expectEqual(true, author.getProp("active").?.value.asBool().?);
     try testing.expectEqual(@as(i64, 2), doc.getNode("dup").?.getProp("a").?.value.asInt().?);
     const sec = doc.getNode("contents").?.getChild("section").?;
-    var pbuf: [4]kdl.Node = undefined;
-    try testing.expectEqual(@as(usize, 2), sec.getChildren("paragraph", &pbuf).len);
+    try testing.expectEqualStrings("section", sec.name());
+    try testing.expectEqualStrings("First", sec.getArg(0).?.value.asString().?);
+    try testing.expectEqual(@as(usize, 2), sec.children().count());
+    var it = sec.children();
+    while (it.next()) |p| try testing.expectEqualStrings("paragraph", p.name());
+    try testing.expectEqual(@as(usize, 1), doc.getNode("dup").?.propCount());
+    try testing.expectEqualStrings("email", author.getPropAt(0).name);
     const nums = doc.getNode("numbers").?;
-    try testing.expectEqualStrings("u8", nums.arguments[0].type_annotation.?);
+    try testing.expectEqualStrings("u8", nums.getArg(0).?.type_annotation.?);
     try testing.expectEqualStrings("f32", nums.getProp("myfloat").?.type_annotation.?);
     try testing.expectApproxEqAbs(@as(f64, 1.5), nums.getProp("myfloat").?.value.asFloat().?, 1e-6);
-    try testing.expect(std.math.isPositiveInf(nums.arguments[2].value.asFloat().?));
-    try testing.expect(std.math.isNegativeInf(nums.arguments[3].value.asFloat().?));
-    try testing.expect(std.math.isNan(nums.arguments[4].value.asFloat().?));
-    try testing.expect(nums.arguments[5].value.isNull());
+    try testing.expect(std.math.isPositiveInf(nums.getArg(2).?.value.asFloat().?));
+    try testing.expect(std.math.isNegativeInf(nums.getArg(3).?.value.asFloat().?));
+    try testing.expect(std.math.isNan(nums.getArg(4).?.value.asFloat().?));
+    try testing.expect(nums.getArg(5).?.value.isNull());
+}
+
+test "node handles survive moving the Document" {
+    var doc = try parse(testing.allocator, "a 1 { b 2 }");
+    const b = doc.getNode("a").?.getChild("b").?;
+    var moved = doc;
+    defer moved.deinit();
+    doc = undefined;
+    try testing.expectEqualStrings("b", b.name());
+    try testing.expectEqual(@as(i64, 2), b.getArg(0).?.value.asInt().?);
 }
 
 test "spec edge cases: disallowed bare keywords, disallowed control/bidi chars, unicode space quoting" {
@@ -147,7 +163,7 @@ test "struct decode and encode roundtrip, ownership, optionals, enums, custom sc
         pub fn isScalar(comptime T: type) bool {
             return T == Port;
         }
-        pub fn decodeScalar(comptime T: type, node: *const kdl.Node) !?T {
+        pub fn decodeScalar(comptime T: type, node: kdl.Node) !?T {
             if (T == Port) return .{ .value = @intCast(try kdl.nodeInt(node)) };
             return null;
         }
