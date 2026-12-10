@@ -127,7 +127,7 @@ pub const Tape = struct {
         return switch (v.tag) {
             .string => .{ .string = self.str(@bitCast(v.payload)) },
             .int => .{ .integer = @as(i64, @bitCast(v.payload)) },
-            .big_int => .{ .integer = self.bigs[v.payload] },
+            .big_int => .{ .integer = self.bigs[@intCast(v.payload)] },
             .float => .{ .float = .{ .value = @bitCast(v.payload), .has_exponent = v.flags & 1 != 0, .has_decimal = v.flags & 2 != 0 } },
             .float_raw => blk: {
                 const raw = self.str(@bitCast(v.payload));
@@ -1179,7 +1179,7 @@ pub fn decodeNodesIntoOptions(comptime T: type, out: *T, nodes: Nodes, comptime 
         const name = node.name();
         var handled = false;
         inline for (info.field_names, info.field_types) |fname, FT| {
-            if (comptime @typeInfo(FT) == .optional or isScalarType(FT) or @typeInfo(FT) == .@"struct") {
+            if (comptime @typeInfo(FT) == .optional or isScalarType(FT) or isCustomScalar(FT, Options) or @typeInfo(FT) == .@"struct") {
                 if (!handled and nameMatches(fname, name, Options)) {
                     try decodeField(FT, &@field(out.*, fname), node, Options);
                     handled = true;
@@ -1195,12 +1195,12 @@ pub fn decodeNodesIntoOptions(comptime T: type, out: *T, nodes: Nodes, comptime 
 fn decodeField(comptime T: type, out: *T, node: Node, comptime Options: type) !void {
     if (@typeInfo(T) == .optional) {
         const C = @typeInfo(T).optional.child;
-        var v: C = if (@typeInfo(C) == .@"struct") .{} else undefined;
+        var v: C = if (comptime @typeInfo(C) == .@"struct" and !isScalarType(C) and !isCustomScalar(C, Options)) .{} else undefined;
         try decodeField(C, &v, node, Options);
         out.* = v;
         return;
     }
-    const custom = comptime (@hasDecl(Options, "isScalar") and Options.isScalar(T));
+    const custom = comptime isCustomScalar(T, Options);
     if (comptime @hasDecl(Options, "decodeScalar")) {
         if (try Options.decodeScalar(T, node)) |v| {
             out.* = v;
@@ -1241,6 +1241,10 @@ fn isScalarType(comptime T: type) bool {
     return T == bool or T == []const u8 or T == Value or T == TypedValue or @typeInfo(T) == .int or @typeInfo(T) == .float or @typeInfo(T) == .@"enum";
 }
 
+fn isCustomScalar(comptime T: type, comptime Options: type) bool {
+    return @hasDecl(Options, "isScalar") and Options.isScalar(T);
+}
+
 fn comptimeKebab(comptime name: []const u8) *const [name.len]u8 {
     comptime {
         var out: [name.len]u8 = undefined;
@@ -1278,7 +1282,7 @@ fn encodeStruct(writer: anytype, value: anytype, comptime Options: type, comptim
         const maybe_v = if (comptime @typeInfo(FT) == .optional) raw_v else @as(?FT, raw_v);
         if (maybe_v) |v| {
             const T = @TypeOf(v);
-            const is_custom = comptime (@hasDecl(Options, "isScalar") and Options.isScalar(T));
+            const is_custom = comptime isCustomScalar(T, Options);
             if (comptime isScalarType(T) or is_custom) {
                 try writeFieldPrefix(writer, indent, fname, " ", Options);
                 var custom_done = false;

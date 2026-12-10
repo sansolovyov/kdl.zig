@@ -177,16 +177,24 @@ test "struct decode and encode roundtrip, ownership, optionals, enums, custom sc
     };
     const Custom = struct {
         port: Port = .{ .value = 123 },
+        opt_port: ?Port = null,
         raw: kdl.Value = .{ .integer = 42 },
         typed: kdl.TypedValue = .{ .type_annotation = "u8", .value = .{ .integer = 7 } },
+        opt_typed: ?kdl.TypedValue = null,
         inf_v: f64 = std.math.inf(f64),
     };
     var cout: std.Io.Writer.Allocating = .init(testing.allocator);
     defer cout.deinit();
-    try kdl.encodeFromOptions(&cout.writer, Custom{}, Opts);
-    try testing.expectEqualStrings("port 123\nraw 42\ntyped (u8)7\ninf-v #inf\n", cout.written());
+    try kdl.encodeFromOptions(&cout.writer, Custom{
+        .opt_port = .{ .value = 456 },
+        .opt_typed = .{ .type_annotation = "i16", .value = .{ .integer = -9 } },
+    }, Opts);
+    try testing.expectEqualStrings("port 123\nopt-port 456\nraw 42\ntyped (u8)7\nopt-typed (i16)-9\ninf-v #inf\n", cout.written());
     var cdec = try kdl.decodeIntoOptions(Custom, testing.allocator, cout.written(), Opts);
     defer cdec.deinit();
     try testing.expectEqual(@as(u16, 123), cdec.value.port.value);
+    try testing.expectEqual(@as(u16, 456), cdec.value.opt_port.?.value);
+    try testing.expectEqualStrings("i16", cdec.value.opt_typed.?.type_annotation.?);
+    try testing.expectEqual(@as(i64, -9), cdec.value.opt_typed.?.value.asInt().?);
     try testing.expect(std.math.isPositiveInf(cdec.value.inf_v));
 }

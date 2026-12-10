@@ -51,3 +51,26 @@ jobs:
 
       - name: zig fmt --check
         run: zig fmt --check build.zig src
+
+  cross:
+    name: Cross-compile (32-bit / WASM)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Compile tests for arm-linux-musleabihf
+        run: zig test -target arm-linux-musleabihf --test-no-exec src/kdl.zig
+
+      - name: Compile tests for wasm32-wasi
+        run: zig test -target wasm32-wasi --test-no-exec src/kdl.zig
+
+      - name: Compile library for wasm32-freestanding
+        run: |
+          printf 'const kdl = @import("kdl");\nexport fn _check() void { _ = &kdl.parse; _ = &kdl.Tape.value; _ = &kdl.Document.format; }\n' > /tmp/kdl_freestanding.zig
+          zig build-obj -target wasm32-freestanding -fno-emit-bin --dep kdl -Mroot=/tmp/kdl_freestanding.zig -Mkdl=src/kdl.zig
