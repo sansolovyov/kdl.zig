@@ -198,3 +198,92 @@ test "struct decode and encode roundtrip, ownership, optionals, enums, custom sc
     try testing.expectEqual(@as(i64, -9), cdec.value.opt_typed.?.value.asInt().?);
     try testing.expect(std.math.isPositiveInf(cdec.value.inf_v));
 }
+
+test "parseOptions max_depth limit (blocks, slashdash, siblings, decodeIntoOptions)" {
+    // max_depth = 0 allows only flat top-level nodes
+    {
+        var doc = try kdl.parseOptions(testing.allocator, "a 1\nb 2\n", .{ .max_depth = 0 });
+        defer doc.deinit();
+        try testing.expectEqual(@as(usize, 2), doc.roots().count());
+    }
+    try testing.expectError(error.MaxDepthExceeded, kdl.parseOptions(testing.allocator, "a { b }", .{ .max_depth = 0 }));
+
+    // max_depth = 1 allows depth-1 siblings, rejects depth-2 (including slashdashed)
+    {
+        var doc = try kdl.parseOptions(testing.allocator, "a { b }\nc { d }\n", .{ .max_depth = 1 });
+        defer doc.deinit();
+        try testing.expectEqual(@as(usize, 2), doc.roots().count());
+    }
+    try testing.expectError(error.MaxDepthExceeded, kdl.parseOptions(testing.allocator, "a { b { c } }", .{ .max_depth = 1 }));
+    try testing.expectError(error.MaxDepthExceeded, kdl.parseOptions(testing.allocator, "/- a { b { c } }", .{ .max_depth = 1 }));
+    try testing.expectError(error.MaxDepthExceeded, kdl.parseOptions(testing.allocator, "a /-{ b { c } }", .{ .max_depth = 1 }));
+
+    // max_depth = 2 allows depth 2, rejects depth 3
+    {
+        var doc = try kdl.parseOptions(testing.allocator, "a { b { c } }", .{ .max_depth = 2 });
+        defer doc.deinit();
+        try testing.expect(doc.getNode("a").?.getChild("b").?.getChild("c") != null);
+    }
+    try testing.expectError(error.MaxDepthExceeded, kdl.parseOptions(testing.allocator, "a { b { c { d } } }", .{ .max_depth = 2 }));
+
+    // decodeIntoOptions respects Options.max_depth
+    const DepthOpts = struct {
+        pub const max_depth: ?usize = 1;
+    };
+    const Leaf = struct { x: u8 = 0 };
+    const Root = struct { child: ?Leaf = null };
+    try testing.expectError(error.MaxDepthExceeded, kdl.decodeIntoOptions(Root, testing.allocator, "child { sub { x 1 } }", DepthOpts));
+}
+
+test "node iterators, hasChildren, isEmpty, asNodes, decodeNodeInto" {
+    var doc = try parse(testing.allocator,
+        \\empty
+        \\item 10 (u8)20 a=1 b="two" a=3 {
+        \\    child "ok"
+        \\}
+    );
+    defer doc.deinit();
+
+    const empty = doc.getNode("empty").?;
+    try testing.expect(!empty.hasChildren());
+    try testing.expect(empty.children().isEmpty());
+    try testing.expect(empty.args().isEmpty());
+    try testing.expect(empty.props().isEmpty());
+
+    const item = doc.getNode("item").?;
+    try testing.expect(item.hasChildren());
+    try testing.expect(!item.children().isEmpty());
+
+    var args_it = item.args();
+    try testing.expectEqual(@as(usize, 2), args_it.count());
+    try testing.expectEqual(@as(i64, 10), args_it.next().?.value.asInt().?);
+    const second_arg = args_it.next().?;
+    try testing.expectEqualStrings("u8", second_arg.type_annotation.?);
+    try testing.expectEqual(@as(i64, 20), second_arg.value.asInt().?);
+    try testing.expect(args_it.isEmpty());
+    try testing.expect(args_it.next() == null);
+
+    var props_it = item.props();
+    try testing.expectEqual(@as(usize, 2), props_it.count());
+    try testing.expectEqualStrings("two", props_it.find("b").?.value.asString().?);
+    const p0 = props_it.next().?;
+    try testing.expectEqualStrings("b", p0.name);
+    try testing.expectEqualStrings("two", p0.value.value.asString().?);
+    const p1 = props_it.next().?;
+    try testing.expectEqualStrings("a", p1.name);
+    try testing.expectEqual(@as(i64, 3), p1.value.value.asInt().?);
+    try testing.expect(props_it.isEmpty());
+    try testing.expect(props_it.next() == null);
+
+    var single = item.asNodes();
+    try testing.expect(!single.isEmpty());
+    try testing.expectEqual(@as(usize, 1), single.count());
+    try testing.expectEqualStrings("item", single.next().?.name());
+    try testing.expect(single.isEmpty());
+    try testing.expect(single.next() == null);
+
+    const Target = struct { child: ?[]const u8 = null };
+    var out: Target = .{};
+    try kdl.decodeNodeInto(Target, &out, item.getChild("child").?);
+    try testing.expectEqualStrings("ok", out.child.?);
+}

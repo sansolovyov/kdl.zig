@@ -1,6 +1,9 @@
 const std = @import("std");
 
-pub const ParseError = error{ UnexpectedToken, InvalidNumber, InvalidEscape, UnterminatedString, UnterminatedMultilineString, UnterminatedRawString, UnterminatedBlockComment, UnexpectedEof, InvalidCharacter, InvalidIdentifier, OutOfMemory, MultilineStringIndentError, InputTooLarge };
+pub const ParseError = error{ UnexpectedToken, InvalidNumber, InvalidEscape, UnterminatedString, UnterminatedMultilineString, UnterminatedRawString, UnterminatedBlockComment, UnexpectedEof, InvalidCharacter, InvalidIdentifier, OutOfMemory, MultilineStringIndentError, InputTooLarge, MaxDepthExceeded };
+pub const ParseOptions = struct {
+    max_depth: ?usize = null,
+};
 pub const DecodeError = error{ InvalidField, WrongValueType, OutOfRange };
 pub const DecodeOptions = struct {};
 
@@ -203,12 +206,21 @@ pub const Node = struct {
     pub fn argCount(self: Node) usize {
         return self.raw().args_len;
     }
+    pub fn args(self: Node) Args {
+        const n = self.raw();
+        return .{ .tape = self.tape, .items = self.tape.args[n.args_start..][0..n.args_len] };
+    }
     pub fn getArg(self: Node, i: usize) ?TypedValue {
         const n = self.raw();
         return if (i < n.args_len) self.tape.typed(self.tape.args[n.args_start + i]) else null;
     }
     pub fn propCount(self: Node) usize {
         return self.raw().props_len;
+    }
+    /// Properties are deduplicated at parse time (rightmost wins).
+    pub fn props(self: Node) Props {
+        const n = self.raw();
+        return .{ .tape = self.tape, .items = self.tape.props[n.props_start..][0..n.props_len] };
     }
     /// Properties are deduplicated at parse time (rightmost wins).
     pub fn getPropAt(self: Node, i: usize) Property {
@@ -220,14 +232,64 @@ pub const Node = struct {
         for (self.tape.props[n.props_start..][0..n.props_len]) |p| if (std.mem.eql(u8, self.tape.str(p.name), key)) return self.tape.typed(p.value);
         return null;
     }
+    pub fn hasChildren(self: Node) bool {
+        return self.raw().end != self.index + 1;
+    }
     pub fn children(self: Node) Nodes {
         return .{ .tape = self.tape, .index = self.index + 1, .end = self.raw().end };
+    }
+    /// Returns a single-element `Nodes` iterator yielding only this node.
+    pub fn asNodes(self: Node) Nodes {
+        return .{ .tape = self.tape, .index = self.index, .end = self.raw().end };
     }
     pub fn getChild(self: Node, key: []const u8) ?Node {
         return self.children().find(key);
     }
     pub fn format(self: Node, w: *std.Io.Writer) std.Io.Writer.Error!void {
         return self.tape.writeNode(w, self.index, 0);
+    }
+};
+
+/// Iterator over a node's positional arguments.
+pub const Args = struct {
+    tape: *const Tape,
+    items: []const RawValue,
+    index: usize = 0,
+
+    pub fn next(self: *Args) ?TypedValue {
+        if (self.index >= self.items.len) return null;
+        defer self.index += 1;
+        return self.tape.typed(self.items[self.index]);
+    }
+    pub fn isEmpty(self: Args) bool {
+        return self.index >= self.items.len;
+    }
+    pub fn count(self: Args) usize {
+        return self.items.len - self.index;
+    }
+};
+
+/// Iterator over a node's deduplicated properties.
+pub const Props = struct {
+    tape: *const Tape,
+    items: []const RawProp,
+    index: usize = 0,
+
+    pub fn next(self: *Props) ?Property {
+        if (self.index >= self.items.len) return null;
+        defer self.index += 1;
+        const p = self.items[self.index];
+        return .{ .name = self.tape.str(p.name), .value = self.tape.typed(p.value) };
+    }
+    pub fn find(self: Props, key: []const u8) ?TypedValue {
+        for (self.items[self.index..]) |p| if (std.mem.eql(u8, self.tape.str(p.name), key)) return self.tape.typed(p.value);
+        return null;
+    }
+    pub fn isEmpty(self: Props) bool {
+        return self.index >= self.items.len;
+    }
+    pub fn count(self: Props) usize {
+        return self.items.len - self.index;
     }
 };
 
@@ -241,6 +303,9 @@ pub const Nodes = struct {
         if (self.index >= self.end) return null;
         defer self.index = self.tape.nodes[self.index].end;
         return .{ .tape = self.tape, .index = self.index };
+    }
+    pub fn isEmpty(self: Nodes) bool {
+        return self.index >= self.end;
     }
     pub fn find(self: Nodes, key: []const u8) ?Node {
         var it = self;
@@ -501,7 +566,11 @@ fn Slab(comptime T: type) type {
 }
 
 pub fn parse(allocator: std.mem.Allocator, source: []const u8) ParseError!Document {
-    return parseCore(allocator, source, false);
+    return parseCore(allocator, source, false, .{});
+}
+
+pub fn parseOptions(allocator: std.mem.Allocator, source: []const u8, options: ParseOptions) ParseError!Document {
+    return parseCore(allocator, source, false, options);
 }
 
 var empty_tape: Tape = .{ .src = "", .nodes = &.{}, .args = &.{}, .props = &.{}, .types = &.{}, .bigs = &.{}, .strs = &.{} };
@@ -511,11 +580,11 @@ fn carve(comptime T: type, slab: []align(8) u8, off: *usize, n: usize) []T {
     return @as([*]T, @ptrCast(@alignCast(slab.ptr + off.*)))[0..n];
 }
 
-fn parseCore(allocator: std.mem.Allocator, raw_source: []const u8, copy_source: bool) ParseError!Document {
+fn parseCore(allocator: std.mem.Allocator, raw_source: []const u8, copy_source: bool, options: ParseOptions) ParseError!Document {
     if (raw_source.len >= 1 << 31) return error.InputTooLarge;
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
-    var r = Reader{ .src = raw_source, .aa = arena.allocator() };
+    var r = Reader{ .src = raw_source, .aa = arena.allocator(), .max_depth = options.max_depth };
     var slab: []align(8) u8 = &.{};
     var tape: *Tape = &empty_tape;
     errdefer if (slab.len > 0) allocator.free(slab);
@@ -557,6 +626,8 @@ inline fn strVal(s: Str) RawValue {
 const Reader = struct {
     src: []const u8,
     pos: usize = 0,
+    depth: usize = 0,
+    max_depth: ?usize = null,
     aa: std.mem.Allocator,
     nodes: Slab(RawNode) = .{},
     args: Slab(RawValue) = .{},
@@ -668,6 +739,13 @@ const Reader = struct {
     }
 
     fn parseNodes(self: *Reader, in_block: bool) ParseError!void {
+        if (in_block) {
+            if (self.max_depth) |limit| if (self.depth >= limit) return error.MaxDepthExceeded;
+            self.depth += 1;
+        }
+        defer if (in_block) {
+            self.depth -= 1;
+        };
         while (true) {
             _ = try self.skipWs(true);
             if (self.pos >= self.src.len) return if (in_block) error.UnexpectedToken else {};
@@ -1161,11 +1239,20 @@ pub fn decodeInto(comptime T: type, allocator: std.mem.Allocator, source: []cons
 }
 
 pub fn decodeIntoOptions(comptime T: type, allocator: std.mem.Allocator, source: []const u8, comptime Options: type) !Decoded(T) {
-    var doc = try parseCore(allocator, source, true);
+    const max_depth: ?usize = if (comptime @hasDecl(Options, "max_depth")) Options.max_depth else null;
+    var doc = try parseCore(allocator, source, true, .{ .max_depth = max_depth });
     errdefer doc.deinit();
     var val: T = .{};
     try decodeNodesIntoOptions(T, &val, doc.roots(), Options);
     return .{ .value = val, .doc = doc };
+}
+
+pub fn decodeNodeInto(comptime T: type, out: *T, node: Node) !void {
+    return decodeNodeIntoOptions(T, out, node, DecodeOptions);
+}
+
+pub fn decodeNodeIntoOptions(comptime T: type, out: *T, node: Node, comptime Options: type) !void {
+    return decodeNodesIntoOptions(T, out, node.asNodes(), Options);
 }
 
 pub fn decodeNodesInto(comptime T: type, out: *T, nodes: Nodes) !void {
