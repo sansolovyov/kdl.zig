@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.2 - 2026-12-10
+
+### Added
+
+- `parseOptions(allocator, source, .{ .max_depth = ... })` and `error.MaxDepthExceeded` (also supported via `Options.max_depth` in `decodeIntoOptions` / `decodeSliceIntoOptions`), covering both regular blocks and `/-` slashdash blocks.
+- `decodeSliceInto` / `decodeSliceIntoOptions` for in-place decoding/overlaying into an existing `*T` without copying the source buffer.
+- `decodeNodeInto` / `decodeNodeIntoOptions`, `Node.asNodes()`, `Node.hasChildren()`, `Nodes.isEmpty()`, `Node.args()` (`Args`), `Node.props()` (`Props`), and `isParseError(err)`.
+
+### Changed
+
+- `Options.decodeNode` is now called before standard struct field matching (returning `false` falls through to field matching and `T.decodeKdlNode`, allowing pre-hooks and field rejections).
+- Decoding an optional nested struct preserves its existing fields (`out.* orelse .{}`) instead of resetting them on overlay.
+
 ## v0.2.1 - 2026-12-10
 
 ### Fixed
