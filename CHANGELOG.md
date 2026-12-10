@@ -1,0 +1,31 @@
+# Changelog
+
+## v0.2.0 - 2026-12-10
+
+- Parsing is 3.8–4.4x faster, formatting 3.4–3.8x faster and peak memory 4.8–5.3x lower on the 16–21 MB HTML-standard benchmarks; parsing a small config is ~4x faster.
+- The library is a single file again: `src/kdl.zig` can be copied into a project as-is.
+
+### Breaking
+
+- Requires Zig 0.17.0.
+- `Document` is a flat preorder tape (`doc.tape`). `Node` is a lightweight handle with `name()`, `typeAnnotation()`, `getArg`, `argCount`, `getProp`, `getPropAt`, `propCount`, `children()` and `getChild`; the `name`, `arguments`, `properties` and `children` fields and `Node.getChildren` are gone.
+- `Document.getNode` and `Node.getChild` return `?Node` instead of `?*const Node`. Iterate children and top-level nodes with the new `Nodes` iterator (`doc.roots()`, `node.children()`: `next`, `find`, `count`).
+- Duplicate properties are removed at parse time (rightmost wins), so `getPropAt`/`propCount` only see the effective properties.
+- `format` methods and `writeString` take a `*std.Io.Writer`.
+- `Tokenizer`, `Token` and `Parser` are no longer exported.
+- Inputs of 2 GiB or more fail with `error.InputTooLarge`.
+
+### Added
+
+- Struct decoding and encoding: `decodeInto`, `decodeIntoOptions`, `decodeNodesInto`, `decodeNodesIntoOptions`, `encodeFrom`, `encodeFromOptions`, `nodeScalar`, `nodeString`, `nodeBool` and `nodeInt`, with kebab-case field names, optionals, enums, nested structs and custom scalar/node hooks.
+- Low-level tape records `RawNode`, `RawValue`, `RawProp` and `Str` for zero-copy traversal.
+
+### Fixed
+
+- Disallowed code points (control characters, bidi marks, a non-leading BOM) are rejected inside strings and comments too, not only between tokens.
+- `writeString` and the formatter quote strings containing Unicode whitespace and escape `U+0085`, `U+2028`, `U+2029`, bidi marks and BOM, so formatted output always parses back.
+- `encodeFrom` writes `#inf`, `#-inf` and `#nan`, and keeps the decimal point for whole-number floats (`1.0`).
+
+## v0.1.0 - 2026-05-28
+
+- Initial release: KDL v2 parser and formatter passing the official test suite.
