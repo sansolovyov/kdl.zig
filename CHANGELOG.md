@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.3 - 2026-12-10
+
+### Changed
+
+- Reduced LLVM IR size and compile time by splitting cold paths (`parseType`, `readHashToken`, `scanWordUtf8`) and removing cascading `inline fn` expansions in `Reader.parseNode` (~11.7x smaller IR) and `Tape.writeNode` (~19.3x smaller IR), while keeping parse and format throughput unchanged.
+
 ## v0.2.2 - 2026-12-10
 
 ### Added
