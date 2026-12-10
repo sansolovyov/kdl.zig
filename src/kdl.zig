@@ -186,7 +186,7 @@ pub const Tape = struct {
     inline fn writeStr(d: *const Tape, w: *std.Io.Writer, s: Str) std.Io.Writer.Error!void {
         return if (s.bare) wSlice(w, d.str(s)) else wStr(w, d.str(s));
     }
-    inline fn writeValue(d: *const Tape, w: *std.Io.Writer, v: RawValue) std.Io.Writer.Error!void {
+    fn writeValue(d: *const Tape, w: *std.Io.Writer, v: RawValue) std.Io.Writer.Error!void {
         if (v.type_idx != 0) try wType(w, d.str(d.types[v.type_idx - 1]));
         switch (v.tag) {
             .string => try d.writeStr(w, @bitCast(v.payload)),
@@ -408,7 +408,7 @@ inline fn wByte(w: *std.Io.Writer, b: u8) std.Io.Writer.Error!void {
     return w.writeByte(b);
 }
 
-inline fn wSlice(w: *std.Io.Writer, sl: []const u8) std.Io.Writer.Error!void {
+fn wSlice(w: *std.Io.Writer, sl: []const u8) std.Io.Writer.Error!void {
     if (sl.len <= w.buffer.len - w.end) {
         const dst = w.buffer[w.end..];
         if (sl.len <= 8) {
@@ -420,13 +420,13 @@ inline fn wSlice(w: *std.Io.Writer, sl: []const u8) std.Io.Writer.Error!void {
     return w.writeAll(sl);
 }
 
-inline fn wSpaces(w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+fn wSpaces(w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
     const sp: [64]u8 = @splat(' ');
     var rem = count;
     while (rem > 0) : (rem -= @min(rem, 64)) try wSlice(w, sp[0..@min(rem, 64)]);
 }
 
-inline fn wType(w: *std.Io.Writer, t: []const u8) std.Io.Writer.Error!void {
+fn wType(w: *std.Io.Writer, t: []const u8) std.Io.Writer.Error!void {
     try wByte(w, '(');
     try wStr(w, t);
     return wByte(w, ')');
@@ -453,7 +453,7 @@ fn formatFloat(w: *std.Io.Writer, fv: Value.FloatValue) std.Io.Writer.Error!void
     if (std.mem.indexOfScalar(u8, sl, '.') == null) try wSlice(w, ".0");
 }
 
-inline fn findEscSimd(s: []const u8, from: usize) usize {
+fn findEscSimd(s: []const u8, from: usize) usize {
     var j = from;
     while (j + 16 <= s.len) : (j += 16) {
         const v: @Vector(16, u8) = s[j..][0..16].*;
@@ -471,7 +471,7 @@ pub fn writeString(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     return wStr(w, s);
 }
 
-inline fn wStr(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+fn wStr(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     if (s.len == 0) return wSlice(w, "\"\"");
     var can_bare = true;
     var first_esc = s.len;
@@ -822,11 +822,9 @@ const Reader = struct {
                 continue;
             }
             if (entries_done or (!is_sd and !had_ws)) return error.UnexpectedToken;
-            if (is_sd) {
-                const m = self.mark();
-                cached_ws = try self.parseEntry();
-                self.reset(m);
-            } else cached_ws = try self.parseEntry();
+            const m = if (is_sd) self.mark() else undefined;
+            cached_ws = try self.parseEntry();
+            if (is_sd) self.reset(m);
         }
         if (!entries_done) {
             args_len = self.args.len - args_start;
@@ -854,6 +852,11 @@ const Reader = struct {
 
     inline fn parseOptType(self: *Reader) ParseError!u32 {
         if (self.pos >= self.src.len or self.src[self.pos] != '(') return 0;
+        return self.parseType();
+    }
+
+    fn parseType(self: *Reader) ParseError!u32 {
+        @branchHint(.cold);
         self.pos += 1;
         _ = try self.skipWs(false);
         try self.types.add(self.aa, @bitCast((try self.readToken(false)).payload));
@@ -864,7 +867,7 @@ const Reader = struct {
         return @intCast(self.types.len);
     }
 
-    inline fn parseEntry(self: *Reader) ParseError!?bool {
+    fn parseEntry(self: *Reader) ParseError!?bool {
         const type_idx = try self.parseOptType();
         var tok = try self.readToken(true);
         var next_ws: ?bool = null;
@@ -903,38 +906,41 @@ const Reader = struct {
             if (c == 'r' and self.pos < self.src.len and self.src[self.pos] == '"') return error.UnexpectedToken;
             return strVal(srcStr(start, self.pos, true));
         }
-        if (c == '#') {
-            var hc: usize = 0;
-            while (self.pos + hc < self.src.len and self.src[self.pos + hc] == '#') hc += 1;
-            if (self.pos + hc < self.src.len and self.src[self.pos + hc] == '"') {
-                if (self.pos + hc + 2 < self.src.len and self.src[self.pos + hc + 1] == '"' and self.src[self.pos + hc + 2] == '"')
-                    return strVal(try self.readMultiline(hc, true));
-                self.pos += hc + 1;
-                const start = self.pos;
-                while (self.pos < self.src.len) : (self.pos += 1) {
-                    if (self.src[self.pos] == '"' and self.pos + 1 + hc <= self.src.len and std.mem.allEqual(u8, self.src[self.pos + 1 ..][0..hc], '#')) {
-                        const s = srcStr(start, self.pos, false);
-                        self.pos += 1 + hc;
-                        return strVal(s);
-                    }
-                    if (nlLen(self.src[self.pos..]) != 0) return error.UnterminatedRawString;
-                    if (isBadByte(self.src[self.pos..])) return error.InvalidCharacter;
+        if (c == '#') return self.readHashToken(allow_value);
+        return error.UnexpectedToken;
+    }
+
+    fn readHashToken(self: *Reader, allow_value: bool) ParseError!RawValue {
+        var hc: usize = 0;
+        while (self.pos + hc < self.src.len and self.src[self.pos + hc] == '#') hc += 1;
+        if (self.pos + hc < self.src.len and self.src[self.pos + hc] == '"') {
+            if (self.pos + hc + 2 < self.src.len and self.src[self.pos + hc + 1] == '"' and self.src[self.pos + hc + 2] == '"')
+                return strVal(try self.readMultiline(hc, true));
+            self.pos += hc + 1;
+            const start = self.pos;
+            while (self.pos < self.src.len) : (self.pos += 1) {
+                if (self.src[self.pos] == '"' and self.pos + 1 + hc <= self.src.len and std.mem.allEqual(u8, self.src[self.pos + 1 ..][0..hc], '#')) {
+                    const s = srcStr(start, self.pos, false);
+                    self.pos += 1 + hc;
+                    return strVal(s);
                 }
-                return error.UnterminatedRawString;
+                if (nlLen(self.src[self.pos..]) != 0) return error.UnterminatedRawString;
+                if (isBadByte(self.src[self.pos..])) return error.InvalidCharacter;
             }
-            if (!allow_value or hc != 1) return error.UnexpectedToken;
-            self.pos += 1;
-            const kw = try self.scanWord();
-            const kws = .{
-                .{ "true", RawValue{ .tag = .true } },
-                .{ "false", RawValue{ .tag = .false } },
-                .{ "null", RawValue{ .tag = .null } },
-                .{ "inf", RawValue{ .tag = .float, .payload = @bitCast(std.math.inf(f64)), .flags = 2 } },
-                .{ "-inf", RawValue{ .tag = .float, .payload = @bitCast(-std.math.inf(f64)), .flags = 2 } },
-                .{ "nan", RawValue{ .tag = .float, .payload = @bitCast(std.math.nan(f64)), .flags = 2 } },
-            };
-            inline for (kws) |pair| if (std.mem.eql(u8, kw, pair[0])) return pair[1];
+            return error.UnterminatedRawString;
         }
+        if (!allow_value or hc != 1) return error.UnexpectedToken;
+        self.pos += 1;
+        const kw = try self.scanWord();
+        const kws = .{
+            .{ "true", RawValue{ .tag = .true } },
+            .{ "false", RawValue{ .tag = .false } },
+            .{ "null", RawValue{ .tag = .null } },
+            .{ "inf", RawValue{ .tag = .float, .payload = @bitCast(std.math.inf(f64)), .flags = 2 } },
+            .{ "-inf", RawValue{ .tag = .float, .payload = @bitCast(-std.math.inf(f64)), .flags = 2 } },
+            .{ "nan", RawValue{ .tag = .float, .payload = @bitCast(std.math.nan(f64)), .flags = 2 } },
+        };
+        inline for (kws) |pair| if (std.mem.eql(u8, kw, pair[0])) return pair[1];
         return error.UnexpectedToken;
     }
 
@@ -943,15 +949,22 @@ const Reader = struct {
         const start = self.pos;
         var i = start;
         while (i < s.len and (CHAR[s[i]] & F_IDENT) != 0) i += 1;
-        if (i < s.len and (CHAR[s[i]] & F_UTF8) != 0) {
-            while (i < s.len) : (i += 1) {
-                if ((CHAR[s[i]] & F_IDENT) != 0) continue;
-                if ((CHAR[s[i]] & F_UTF8) == 0) break;
-                switch (utf8Info(s[i..]).kind) {
-                    .other => {},
-                    .bad => return error.InvalidCharacter,
-                    .ws, .nl => break,
-                }
+        if (i < s.len and (CHAR[s[i]] & F_UTF8) != 0) return self.scanWordUtf8(start, i);
+        self.pos = i;
+        return if (i > start) s[start..i] else error.UnexpectedToken;
+    }
+
+    fn scanWordUtf8(self: *Reader, start: usize, initial: usize) ParseError![]const u8 {
+        @branchHint(.cold);
+        const s = self.src;
+        var i = initial;
+        while (i < s.len) : (i += 1) {
+            if ((CHAR[s[i]] & F_IDENT) != 0) continue;
+            if ((CHAR[s[i]] & F_UTF8) == 0) break;
+            switch (utf8Info(s[i..]).kind) {
+                .other => {},
+                .bad => return error.InvalidCharacter,
+                .ws, .nl => break,
             }
         }
         self.pos = i;
