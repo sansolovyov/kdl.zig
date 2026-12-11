@@ -1441,9 +1441,15 @@ const DecodeEnumSpec = struct {
     write: *const fn (*anyopaque, i128) void,
 };
 
+const OptStructInit = struct {
+    ptr: *anyopaque,
+    was_null: bool,
+};
+
 const OptDecodeStructSpec = struct {
     spec: *const DecodeStructSpec,
-    decode: *const fn (*anyopaque, *const DecodeStructSpec, Node, ?*DecodeDiagnostics) anyerror!void,
+    init: *const fn (*anyopaque) OptStructInit,
+    clear: *const fn (*anyopaque) void,
 };
 
 const DecodeFieldKind = union(enum) {
@@ -1543,7 +1549,7 @@ fn decodeStructSpec(comptime T: type, comptime Options: type) *const DecodeStruc
             .pre_hook = if (@hasDecl(Options, "decodeNode")) makePreHook(T, Options) else null,
             .post_hook = if (@hasDecl(T, "decodeKdlNode")) makePostHook(T) else null,
             .name_matcher = if (@hasDecl(Options, "fieldNameMatches") and !hasComptimeNameMatcher(Options)) &Options.fieldNameMatches else null,
-            .try_decode_scalar = if (@hasDecl(Options, "decodeScalar")) makeTryDecodeScalar(T, Options) else null,
+            .try_decode_scalar = if (@hasDecl(Options, "decodeScalar") and !@hasDecl(Options, "isScalar")) makeTryDecodeScalar(T, Options) else null,
         };
     };
     return &S.spec;
@@ -1578,16 +1584,22 @@ fn makeTryDecodeScalar(comptime T: type, comptime Options: type) *const fn (*any
     }).call;
 }
 
-fn makeOptStructDecoder(comptime C: type) *const fn (*anyopaque, *const DecodeStructSpec, Node, ?*DecodeDiagnostics) anyerror!void {
+fn makeOptStructInit(comptime C: type) *const fn (*anyopaque) OptStructInit {
     return &(struct {
-        fn call(ptr: *anyopaque, spec: *const DecodeStructSpec, node: Node, diag: ?*DecodeDiagnostics) anyerror!void {
+        fn call(ptr: *anyopaque) OptStructInit {
             const opt: *?C = @ptrCast(@alignCast(ptr));
             const was_null = opt.* == null;
             if (was_null) opt.* = .{};
-            errdefer if (was_null) {
-                opt.* = null;
-            };
-            try decodeStructNode(spec, @ptrCast(&opt.*.?), node, diag);
+            return .{ .ptr = @ptrCast(&opt.*.?), .was_null = was_null };
+        }
+    }).call;
+}
+
+fn makeOptStructClear(comptime C: type) *const fn (*anyopaque) void {
+    return &(struct {
+        fn call(ptr: *anyopaque) void {
+            const opt: *?C = @ptrCast(@alignCast(ptr));
+            opt.* = null;
         }
     }).call;
 }
@@ -1720,13 +1732,18 @@ fn classifyDecodeField(comptime FT: type, comptime Options: type) DecodeFieldKin
     if (@typeInfo(C) == .@"struct" and !isScalarType(C) and !isCustomScalar(C, Options)) {
         const sub_spec = decodeStructSpec(C, Options);
         if (is_opt) {
-            return .{ .opt_substruct = .{ .spec = sub_spec, .decode = makeOptStructDecoder(C) } };
+            return .{ .opt_substruct = .{
+                .spec = sub_spec,
+                .init = makeOptStructInit(C),
+                .clear = makeOptStructClear(C),
+            } };
         }
         return .{ .substruct = sub_spec };
     }
 
-    // Custom scalar or Options.decodeScalar override
-    if (@hasDecl(Options, "decodeScalar") or isCustomScalar(C, Options)) {
+    // Custom scalar, or Options.decodeScalar override when Options.isScalar is not declared
+    const use_decode_scalar = isCustomScalar(C, Options) or (@hasDecl(Options, "decodeScalar") and !@hasDecl(Options, "isScalar"));
+    if (use_decode_scalar) {
         return .{ .custom = makeCustomFieldDecoder(FT, Options) };
     }
 
@@ -1857,7 +1874,7 @@ fn decodeNodesBySpec(spec: *const DecodeStructSpec, out: *anyopaque, nodes: Node
                     .builtin => |bk| try decodeBuiltinScalar(bk, field_ptr, node),
                     .enum_field => |es| try decodeEnumBySpec(es, field_ptr, node, spec.name_matcher),
                     .substruct => |sub| try decodeStructNode(sub, field_ptr, node, diag),
-                    .opt_substruct => |os| try os.decode(field_ptr, os.spec, node, diag),
+                    .opt_substruct => |os| try decodeOptStructNode(os, field_ptr, node, diag),
                     .custom => |f| try f(field_ptr, node, diag),
                 }
                 handled = true;
@@ -1872,6 +1889,12 @@ fn decodeNodesBySpec(spec: *const DecodeStructSpec, out: *anyopaque, nodes: Node
 
         if (diag) |d| d.restore(saved);
     }
+}
+
+fn decodeOptStructNode(os: OptDecodeStructSpec, ptr: *anyopaque, node: Node, diag: ?*DecodeDiagnostics) anyerror!void {
+    const r = os.init(ptr);
+    errdefer if (r.was_null) os.clear(ptr);
+    return decodeStructNode(os.spec, r.ptr, node, diag);
 }
 
 fn decodeStructNode(spec: *const DecodeStructSpec, out: *anyopaque, node: Node, diag: ?*DecodeDiagnostics) anyerror!void {
@@ -2148,7 +2171,8 @@ fn classifyEncodeField(comptime FT: type, comptime Options: type) EncodeFieldKin
     const is_custom = isCustomScalar(C, Options);
 
     if (isScalarType(C) or is_custom) {
-        if (@hasDecl(Options, "encodeScalar") or is_custom) {
+        const use_encode_scalar = is_custom or (@hasDecl(Options, "encodeScalar") and !@hasDecl(Options, "isScalar"));
+        if (use_encode_scalar) {
             return .{ .custom = .{
                 .is_present = if (is_opt) makeOptIsPresent(C) else null,
                 .write = makeCustomScalarEncoder(FT, Options),
