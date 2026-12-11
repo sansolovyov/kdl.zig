@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.4 - 2026-12-11
+
+### Added
+
+- `DecodeDiagnostics` (zero-allocation fixed-buffer error path tracker with `path()`, `leaf()`, `reset()`, `format()`) and `*Diag` variants of all decode functions (`decodeIntoDiag`, `decodeIntoOptionsDiag`, `decodeSliceIntoDiag`, `decodeSliceIntoOptionsDiag`, `decodeNodeIntoDiag`, `decodeNodeIntoOptionsDiag`, `decodeNodesIntoDiag`, `decodeNodesIntoOptionsDiag`).
+
+### Changed
+
+- Replaced code-unrolled `inline for` in struct decoding and encoding with static `.rodata` field descriptor tables and non-generic runtime loops (with comptime-sorted binary search for decoding structs of 8+ fields), reducing `decode + encode` LLVM IR by ~13.9x (O(1) per field) and cutting `ReleaseFast` compile time on large configs (~185 fields) by ~26% while preserving the existing public API.
+
 ## v0.2.3 - 2026-12-10
 
 ### Changed
