@@ -1244,6 +1244,57 @@ pub fn nodeInt(node: Node) DecodeError!i128 {
     };
 }
 
+pub const DecodeDiagnostics = struct {
+    path_buf: [256]u8 = undefined,
+    path_len: usize = 0,
+    leaf_start: usize = 0,
+    truncated: bool = false,
+
+    const Saved = struct { len: usize, leaf_start: usize, truncated: bool };
+
+    pub fn reset(self: *DecodeDiagnostics) void {
+        self.path_len = 0;
+        self.leaf_start = 0;
+        self.truncated = false;
+    }
+
+    pub fn path(self: *const DecodeDiagnostics) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+
+    pub fn leaf(self: *const DecodeDiagnostics) []const u8 {
+        return self.path_buf[self.leaf_start..self.path_len];
+    }
+
+    pub fn format(self: DecodeDiagnostics, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        return writer.writeAll(self.path());
+    }
+
+    fn pushSegment(self: *DecodeDiagnostics, name: []const u8) Saved {
+        const saved: Saved = .{ .len = self.path_len, .leaf_start = self.leaf_start, .truncated = self.truncated };
+        if (self.truncated) return saved;
+        const need_dot: usize = if (self.path_len > 0) 1 else 0;
+        if (self.path_len + need_dot + name.len > self.path_buf.len) {
+            self.truncated = true;
+            return saved;
+        }
+        if (need_dot != 0) {
+            self.path_buf[self.path_len] = '.';
+            self.path_len += 1;
+        }
+        self.leaf_start = self.path_len;
+        @memcpy(self.path_buf[self.path_len..][0..name.len], name);
+        self.path_len += name.len;
+        return saved;
+    }
+
+    fn restore(self: *DecodeDiagnostics, saved: Saved) void {
+        self.path_len = saved.len;
+        self.leaf_start = saved.leaf_start;
+        self.truncated = saved.truncated;
+    }
+};
+
 pub fn Decoded(comptime T: type) type {
     return struct {
         value: T,
@@ -1255,15 +1306,24 @@ pub fn Decoded(comptime T: type) type {
 }
 
 pub fn decodeInto(comptime T: type, allocator: std.mem.Allocator, source: []const u8) !Decoded(T) {
-    return decodeIntoOptions(T, allocator, source, DecodeOptions);
+    return decodeIntoOptionsDiag(T, allocator, source, DecodeOptions, null);
+}
+
+pub fn decodeIntoDiag(comptime T: type, allocator: std.mem.Allocator, source: []const u8, diag: ?*DecodeDiagnostics) !Decoded(T) {
+    return decodeIntoOptionsDiag(T, allocator, source, DecodeOptions, diag);
 }
 
 pub fn decodeIntoOptions(comptime T: type, allocator: std.mem.Allocator, source: []const u8, comptime Options: type) !Decoded(T) {
+    return decodeIntoOptionsDiag(T, allocator, source, Options, null);
+}
+
+pub fn decodeIntoOptionsDiag(comptime T: type, allocator: std.mem.Allocator, source: []const u8, comptime Options: type, diag: ?*DecodeDiagnostics) !Decoded(T) {
+    if (diag) |d| d.reset();
     const max_depth: ?usize = if (comptime @hasDecl(Options, "max_depth")) Options.max_depth else null;
     var doc = try parseCore(allocator, source, true, .{ .max_depth = max_depth });
     errdefer doc.deinit();
     var val: T = .{};
-    try decodeNodesIntoOptions(T, &val, doc.roots(), Options);
+    try decodeNodesIntoOptionsDiag(T, &val, doc.roots(), Options, diag);
     return .{ .value = val, .doc = doc };
 }
 
@@ -1271,96 +1331,638 @@ pub fn decodeIntoOptions(comptime T: type, allocator: std.mem.Allocator, source:
 /// The temporary `Document` is freed before returning, so decoded fields must not borrow slices from `source`
 /// (use `decodeInto` / `decodeIntoOptions` when `T` contains `[]const u8` fields).
 pub fn decodeSliceInto(comptime T: type, out: *T, allocator: std.mem.Allocator, source: []const u8) !void {
-    return decodeSliceIntoOptions(T, out, allocator, source, DecodeOptions);
+    return decodeSliceIntoOptionsDiag(T, out, allocator, source, DecodeOptions, null);
+}
+
+pub fn decodeSliceIntoDiag(comptime T: type, out: *T, allocator: std.mem.Allocator, source: []const u8, diag: ?*DecodeDiagnostics) !void {
+    return decodeSliceIntoOptionsDiag(T, out, allocator, source, DecodeOptions, diag);
 }
 
 pub fn decodeSliceIntoOptions(comptime T: type, out: *T, allocator: std.mem.Allocator, source: []const u8, comptime Options: type) !void {
+    return decodeSliceIntoOptionsDiag(T, out, allocator, source, Options, null);
+}
+
+pub fn decodeSliceIntoOptionsDiag(comptime T: type, out: *T, allocator: std.mem.Allocator, source: []const u8, comptime Options: type, diag: ?*DecodeDiagnostics) !void {
+    if (diag) |d| d.reset();
     const max_depth: ?usize = if (comptime @hasDecl(Options, "max_depth")) Options.max_depth else null;
     var doc = try parseCore(allocator, source, false, .{ .max_depth = max_depth });
     defer doc.deinit();
-    try decodeNodesIntoOptions(T, out, doc.roots(), Options);
+    try decodeNodesIntoOptionsDiag(T, out, doc.roots(), Options, diag);
 }
 
 pub fn decodeNodeInto(comptime T: type, out: *T, node: Node) !void {
-    return decodeNodeIntoOptions(T, out, node, DecodeOptions);
+    return decodeNodeIntoOptionsDiag(T, out, node, DecodeOptions, null);
+}
+
+pub fn decodeNodeIntoDiag(comptime T: type, out: *T, node: Node, diag: ?*DecodeDiagnostics) !void {
+    return decodeNodeIntoOptionsDiag(T, out, node, DecodeOptions, diag);
 }
 
 pub fn decodeNodeIntoOptions(comptime T: type, out: *T, node: Node, comptime Options: type) !void {
-    return decodeNodesIntoOptions(T, out, node.asNodes(), Options);
+    return decodeNodeIntoOptionsDiag(T, out, node, Options, null);
+}
+
+pub fn decodeNodeIntoOptionsDiag(comptime T: type, out: *T, node: Node, comptime Options: type, diag: ?*DecodeDiagnostics) !void {
+    return decodeNodesIntoOptionsDiag(T, out, node.asNodes(), Options, diag);
 }
 
 pub fn decodeNodesInto(comptime T: type, out: *T, nodes: Nodes) !void {
-    return decodeNodesIntoOptions(T, out, nodes, DecodeOptions);
+    return decodeNodesIntoOptionsDiag(T, out, nodes, DecodeOptions, null);
+}
+
+pub fn decodeNodesIntoDiag(comptime T: type, out: *T, nodes: Nodes, diag: ?*DecodeDiagnostics) !void {
+    return decodeNodesIntoOptionsDiag(T, out, nodes, DecodeOptions, diag);
 }
 
 pub fn decodeNodesIntoOptions(comptime T: type, out: *T, nodes: Nodes, comptime Options: type) !void {
-    const info = @typeInfo(T).@"struct";
-    var it = nodes;
-    while (it.next()) |node| {
-        const name = node.name();
-        var handled = false;
-        if (comptime @hasDecl(Options, "decodeNode")) handled = try Options.decodeNode(T, out, node);
-        if (!handled) {
-            inline for (info.field_names, info.field_types) |fname, FT| {
-                if (comptime @typeInfo(FT) == .optional or isScalarType(FT) or isCustomScalar(FT, Options) or @typeInfo(FT) == .@"struct") {
-                    if (!handled and nameMatches(fname, name, Options)) {
-                        try decodeField(FT, &@field(out.*, fname), node, Options);
-                        handled = true;
-                    }
-                }
-            }
-        }
-        if (!handled and comptime @hasDecl(T, "decodeKdlNode")) handled = try T.decodeKdlNode(out, node);
-        if (!handled) return error.InvalidField;
+    return decodeNodesIntoOptionsDiag(T, out, nodes, Options, null);
+}
+
+pub fn decodeNodesIntoOptionsDiag(comptime T: type, out: *T, nodes: Nodes, comptime Options: type, diag: ?*DecodeDiagnostics) (if (hasCustomErrorHooks(T, Options)) anyerror else DecodeError)!void {
+    if (diag) |d| d.reset();
+    const spec = comptime decodeStructSpec(T, Options);
+    if (comptime hasCustomErrorHooks(T, Options)) {
+        return decodeNodesBySpec(spec, @ptrCast(out), nodes, diag);
+    } else {
+        decodeNodesBySpec(spec, @ptrCast(out), nodes, diag) catch |err| return @errorCast(err);
     }
 }
 
-fn decodeField(comptime T: type, out: *T, node: Node, comptime Options: type) !void {
-    if (@typeInfo(T) == .optional) {
-        const C = @typeInfo(T).optional.child;
-        var v: C = if (comptime @typeInfo(C) == .@"struct" and !isScalarType(C) and !isCustomScalar(C, Options))
-            (out.* orelse .{})
-        else
-            undefined;
-        try decodeField(C, &v, node, Options);
-        out.* = v;
-        return;
-    }
-    const custom = comptime isCustomScalar(T, Options);
-    if (comptime @hasDecl(Options, "decodeScalar")) {
-        if (try Options.decodeScalar(T, node)) |v| {
-            out.* = v;
-            return;
+// --- Table-driven struct decoder internals ---
+
+const NameMatcher = *const fn ([]const u8, []const u8) bool;
+
+const BuiltinScalar = enum(u8) {
+    bool,
+    opt_bool,
+    string,
+    opt_string,
+    value,
+    opt_value,
+    typed_value,
+    opt_typed_value,
+    u8,
+    opt_u8,
+    u16,
+    opt_u16,
+    u32,
+    opt_u32,
+    u64,
+    opt_u64,
+    u128,
+    opt_u128,
+    usize,
+    opt_usize,
+    i8,
+    opt_i8,
+    i16,
+    opt_i16,
+    i32,
+    opt_i32,
+    i64,
+    opt_i64,
+    i128,
+    opt_i128,
+    isize,
+    opt_isize,
+    f32,
+    opt_f32,
+    f64,
+    opt_f64,
+};
+
+const EnumVariant = struct {
+    name: []const u8,
+    value: i128,
+};
+
+const DecodeEnumSpec = struct {
+    variants: []const EnumVariant,
+    write: *const fn (*anyopaque, i128) void,
+};
+
+const OptDecodeStructSpec = struct {
+    spec: *const DecodeStructSpec,
+    decode: *const fn (*anyopaque, *const DecodeStructSpec, Node, ?*DecodeDiagnostics) anyerror!void,
+};
+
+const DecodeFieldKind = union(enum) {
+    builtin: BuiltinScalar,
+    enum_field: DecodeEnumSpec,
+    substruct: *const DecodeStructSpec,
+    opt_substruct: OptDecodeStructSpec,
+    custom: *const fn (*anyopaque, Node, ?*DecodeDiagnostics) anyerror!void,
+};
+
+const DecodeFieldSpec = struct {
+    name: []const u8,
+    offset: usize,
+    kind: DecodeFieldKind,
+    comptime_matcher: ?*const fn ([]const u8) bool = null,
+};
+
+const DecodeStructSpec = struct {
+    fields: []const DecodeFieldSpec,
+    sorted: bool,
+    pre_hook: ?*const fn (*anyopaque, Node) anyerror!bool = null,
+    post_hook: ?*const fn (*anyopaque, Node) anyerror!bool = null,
+    name_matcher: ?NameMatcher = null,
+    try_decode_scalar: ?*const fn (*anyopaque, Node) anyerror!bool = null,
+};
+
+fn builtinScalarKind(comptime T: type) ?BuiltinScalar {
+    return switch (T) {
+        bool => .bool,
+        ?bool => .opt_bool,
+        []const u8 => .string,
+        ?[]const u8 => .opt_string,
+        Value => .value,
+        ?Value => .opt_value,
+        TypedValue => .typed_value,
+        ?TypedValue => .opt_typed_value,
+        u8 => .u8,
+        ?u8 => .opt_u8,
+        u16 => .u16,
+        ?u16 => .opt_u16,
+        u32 => .u32,
+        ?u32 => .opt_u32,
+        u64 => .u64,
+        ?u64 => .opt_u64,
+        u128 => .u128,
+        ?u128 => .opt_u128,
+        usize => .usize,
+        ?usize => .opt_usize,
+        i8 => .i8,
+        ?i8 => .opt_i8,
+        i16 => .i16,
+        ?i16 => .opt_i16,
+        i32 => .i32,
+        ?i32 => .opt_i32,
+        i64 => .i64,
+        ?i64 => .opt_i64,
+        i128 => .i128,
+        ?i128 => .opt_i128,
+        isize => .isize,
+        ?isize => .opt_isize,
+        f32 => .f32,
+        ?f32 => .opt_f32,
+        f64 => .f64,
+        ?f64 => .opt_f64,
+        else => null,
+    };
+}
+
+fn hasCustomErrorHooks(comptime T: type, comptime Options: type) bool {
+    if (@hasDecl(Options, "decodeNode") or @hasDecl(Options, "decodeScalar")) return true;
+    return structTreeHasDecodeKdlNode(T, Options);
+}
+
+fn structTreeHasDecodeKdlNode(comptime T: type, comptime Options: type) bool {
+    if (@hasDecl(T, "decodeKdlNode")) return true;
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_types) |FT| {
+        const C = if (@typeInfo(FT) == .optional) @typeInfo(FT).optional.child else FT;
+        if (@typeInfo(C) == .@"struct" and !isScalarType(C) and !isCustomScalar(C, Options)) {
+            if (structTreeHasDecodeKdlNode(C, Options)) return true;
         }
-        if (custom) return error.WrongValueType;
-    } else if (custom) return error.WrongValueType;
-    if (comptime isScalarType(T)) {
-        const tv = try nodeScalar(node);
-        out.* = if (T == bool) tv.value.asBool() orelse return error.WrongValueType else if (T == []const u8) tv.value.asString() orelse return error.WrongValueType else if (T == Value) tv.value else if (T == TypedValue) tv else switch (@typeInfo(T)) {
-            .int => switch (tv.value) {
-                .integer => |i| std.math.cast(T, i) orelse return error.OutOfRange,
-                else => return error.WrongValueType,
-            },
-            .float => switch (tv.value) {
-                .float => |f| @floatCast(f.value),
+    }
+    return false;
+}
+
+fn hasComptimeNameMatcher(comptime Options: type) bool {
+    if (!@hasDecl(Options, "fieldNameMatches")) return false;
+    return @typeInfo(@TypeOf(Options.fieldNameMatches)).@"fn".is_generic;
+}
+
+fn decodeStructSpec(comptime T: type, comptime Options: type) *const DecodeStructSpec {
+    const S = struct {
+        const built = buildDecodeFields(T, Options);
+        const spec: DecodeStructSpec = .{
+            .fields = &built.fields,
+            .sorted = built.sorted,
+            .pre_hook = if (@hasDecl(Options, "decodeNode")) makePreHook(T, Options) else null,
+            .post_hook = if (@hasDecl(T, "decodeKdlNode")) makePostHook(T) else null,
+            .name_matcher = if (@hasDecl(Options, "fieldNameMatches") and !hasComptimeNameMatcher(Options)) &Options.fieldNameMatches else null,
+            .try_decode_scalar = if (@hasDecl(Options, "decodeScalar")) makeTryDecodeScalar(T, Options) else null,
+        };
+    };
+    return &S.spec;
+}
+
+fn makePreHook(comptime T: type, comptime Options: type) *const fn (*anyopaque, Node) anyerror!bool {
+    return &(struct {
+        fn call(ptr: *anyopaque, node: Node) anyerror!bool {
+            return Options.decodeNode(T, @ptrCast(@alignCast(ptr)), node);
+        }
+    }).call;
+}
+
+fn makePostHook(comptime T: type) *const fn (*anyopaque, Node) anyerror!bool {
+    return &(struct {
+        fn call(ptr: *anyopaque, node: Node) anyerror!bool {
+            return T.decodeKdlNode(@ptrCast(@alignCast(ptr)), node);
+        }
+    }).call;
+}
+
+fn makeTryDecodeScalar(comptime T: type, comptime Options: type) *const fn (*anyopaque, Node) anyerror!bool {
+    return &(struct {
+        fn call(ptr: *anyopaque, node: Node) anyerror!bool {
+            if (try Options.decodeScalar(T, node)) |v| {
+                const out: *T = @ptrCast(@alignCast(ptr));
+                out.* = v;
+                return true;
+            }
+            return false;
+        }
+    }).call;
+}
+
+fn makeOptStructDecoder(comptime C: type) *const fn (*anyopaque, *const DecodeStructSpec, Node, ?*DecodeDiagnostics) anyerror!void {
+    return &(struct {
+        fn call(ptr: *anyopaque, spec: *const DecodeStructSpec, node: Node, diag: ?*DecodeDiagnostics) anyerror!void {
+            const opt: *?C = @ptrCast(@alignCast(ptr));
+            const was_null = opt.* == null;
+            if (was_null) opt.* = .{};
+            errdefer if (was_null) {
+                opt.* = null;
+            };
+            try decodeStructNode(spec, @ptrCast(&opt.*.?), node, diag);
+        }
+    }).call;
+}
+
+fn enumVariants(comptime E: type, comptime use_raw_name: bool) []const EnumVariant {
+    const info = @typeInfo(E).@"enum";
+    const S = struct {
+        const variants: [info.field_names.len]EnumVariant = blk: {
+            @setEvalBranchQuota(info.field_names.len * 100 + 2000);
+            var arr: [info.field_names.len]EnumVariant = undefined;
+            for (info.field_names, info.field_values, 0..) |fnm, fv, i| {
+                arr[i] = .{
+                    .name = if (use_raw_name) fnm else comptimeKebab(fnm),
+                    .value = @intCast(fv),
+                };
+            }
+            break :blk arr;
+        };
+    };
+    return &S.variants;
+}
+
+fn makeEnumWriter(comptime E: type, comptime is_opt: bool) *const fn (*anyopaque, i128) void {
+    return &(struct {
+        fn call(ptr: *anyopaque, v: i128) void {
+            const val: E = @fromBackingInt(@intCast(v));
+            if (is_opt) {
+                const out: *?E = @ptrCast(@alignCast(ptr));
+                out.* = val;
+            } else {
+                const out: *E = @ptrCast(@alignCast(ptr));
+                out.* = val;
+            }
+        }
+    }).call;
+}
+
+fn makeComptimeNameMatcher(comptime field_name: []const u8, comptime Options: type) *const fn ([]const u8) bool {
+    return &(struct {
+        fn call(node_name: []const u8) bool {
+            return Options.fieldNameMatches(field_name, node_name);
+        }
+    }).call;
+}
+
+fn makeCustomFieldDecoder(comptime FT: type, comptime Options: type) *const fn (*anyopaque, Node, ?*DecodeDiagnostics) anyerror!void {
+    return &(struct {
+        fn call(ptr: *anyopaque, node: Node, diag: ?*DecodeDiagnostics) anyerror!void {
+            _ = diag;
+            const is_opt = @typeInfo(FT) == .optional;
+            const C = if (is_opt) @typeInfo(FT).optional.child else FT;
+            if (comptime is_opt and @typeInfo(C) == .optional) {
+                var v: C = undefined;
+                try makeCustomFieldDecoder(C, Options)(@ptrCast(&v), node, null);
+                @as(*FT, @ptrCast(@alignCast(ptr))).* = v;
+                return;
+            }
+            const custom = comptime isCustomScalar(C, Options);
+            if (comptime @hasDecl(Options, "decodeScalar")) {
+                if (try Options.decodeScalar(C, node)) |v| {
+                    if (is_opt) {
+                        @as(*?C, @ptrCast(@alignCast(ptr))).* = v;
+                    } else {
+                        @as(*C, @ptrCast(@alignCast(ptr))).* = v;
+                    }
+                    return;
+                }
+                if (custom) return error.WrongValueType;
+            } else if (custom) return error.WrongValueType;
+
+            if (comptime builtinScalarKind(FT)) |bk| {
+                return decodeBuiltinScalar(bk, ptr, node);
+            }
+            if (comptime @typeInfo(C) == .@"enum") {
+                if (comptime hasComptimeNameMatcher(Options)) {
+                    const tv = try nodeScalar(node);
+                    const s = tv.value.asString() orelse return error.WrongValueType;
+                    const info = @typeInfo(C).@"enum";
+                    inline for (info.field_names, info.field_values) |fnm, fv| {
+                        if (Options.fieldNameMatches(fnm, s)) {
+                            const ev: C = @fromBackingInt(@intCast(fv));
+                            if (is_opt) {
+                                @as(*?C, @ptrCast(@alignCast(ptr))).* = ev;
+                            } else {
+                                @as(*C, @ptrCast(@alignCast(ptr))).* = ev;
+                            }
+                            return;
+                        }
+                    }
+                    return error.InvalidField;
+                }
+                const es: DecodeEnumSpec = .{
+                    .variants = comptime enumVariants(C, @hasDecl(Options, "fieldNameMatches")),
+                    .write = makeEnumWriter(C, is_opt),
+                };
+                const matcher: ?NameMatcher = if (comptime @hasDecl(Options, "fieldNameMatches")) &Options.fieldNameMatches else null;
+                return decodeEnumBySpec(es, ptr, node, matcher);
+            }
+            if (comptime isScalarType(C)) {
+                const tv = try nodeScalar(node);
+                const val: C = switch (@typeInfo(C)) {
+                    .int => switch (tv.value) {
+                        .integer => |i| std.math.cast(C, i) orelse return error.OutOfRange,
+                        else => return error.WrongValueType,
+                    },
+                    .float => switch (tv.value) {
+                        .float => |f| @floatCast(f.value),
+                        .integer => |i| @floatFromInt(i),
+                        else => return error.WrongValueType,
+                    },
+                    else => @compileError("unsupported KDL scalar type: " ++ @typeName(C)),
+                };
+                if (is_opt) {
+                    @as(*?C, @ptrCast(@alignCast(ptr))).* = val;
+                } else {
+                    @as(*C, @ptrCast(@alignCast(ptr))).* = val;
+                }
+                return;
+            }
+            @compileError("unsupported KDL decode field type: " ++ @typeName(FT));
+        }
+    }).call;
+}
+
+fn classifyDecodeField(comptime FT: type, comptime Options: type) DecodeFieldKind {
+    const is_opt = @typeInfo(FT) == .optional;
+    const C = if (is_opt) @typeInfo(FT).optional.child else FT;
+
+    // Nested struct (not scalar and not custom scalar)
+    if (@typeInfo(C) == .@"struct" and !isScalarType(C) and !isCustomScalar(C, Options)) {
+        const sub_spec = decodeStructSpec(C, Options);
+        if (is_opt) {
+            return .{ .opt_substruct = .{ .spec = sub_spec, .decode = makeOptStructDecoder(C) } };
+        }
+        return .{ .substruct = sub_spec };
+    }
+
+    // Custom scalar or Options.decodeScalar override
+    if (@hasDecl(Options, "decodeScalar") or isCustomScalar(C, Options)) {
+        return .{ .custom = makeCustomFieldDecoder(FT, Options) };
+    }
+
+    // Standard built-in scalar (non-generic runtime path!)
+    if (builtinScalarKind(FT)) |bk| {
+        return .{ .builtin = bk };
+    }
+
+    // Standard enum (table-driven!)
+    if (@typeInfo(C) == .@"enum" and !hasComptimeNameMatcher(Options)) {
+        return .{ .enum_field = .{
+            .variants = enumVariants(C, @hasDecl(Options, "fieldNameMatches")),
+            .write = makeEnumWriter(C, is_opt),
+        } };
+    }
+
+    // Exotic scalar (arbitrary int width, f16/f128, nested optional, comptime-matched enum)
+    return .{ .custom = makeCustomFieldDecoder(FT, Options) };
+}
+
+fn buildDecodeFields(comptime T: type, comptime Options: type) type {
+    const info = @typeInfo(T).@"struct";
+    const use_custom_match = @hasDecl(Options, "fieldNameMatches");
+    const use_comptime_match = hasComptimeNameMatcher(Options);
+
+    const count: usize = comptime blk: {
+        @setEvalBranchQuota(info.field_types.len * 100 + 2000);
+        var n: usize = 0;
+        for (info.field_types) |FT| {
+            if (@typeInfo(FT) == .optional or isScalarType(FT) or isCustomScalar(FT, Options) or @typeInfo(FT) == .@"struct") {
+                n += 1;
+            }
+        }
+        break :blk n;
+    };
+
+    const result = comptime blk: {
+        @setEvalBranchQuota(count * count * 10 + info.field_names.len * 200 + 10_000);
+        var arr: [count]DecodeFieldSpec = undefined;
+        var idx: usize = 0;
+        for (info.field_names, info.field_types) |fname, FT| {
+            if (@typeInfo(FT) == .optional or isScalarType(FT) or isCustomScalar(FT, Options) or @typeInfo(FT) == .@"struct") {
+                arr[idx] = .{
+                    .name = if (use_custom_match) fname else comptimeKebab(fname),
+                    .offset = @offsetOf(T, fname),
+                    .kind = classifyDecodeField(FT, Options),
+                    .comptime_matcher = if (use_comptime_match) makeComptimeNameMatcher(fname, Options) else null,
+                };
+                idx += 1;
+            }
+        }
+        var can_sort = !use_custom_match;
+        if (can_sort and count > 1) {
+            // Insertion sort by name for binary search at runtime
+            var i: usize = 1;
+            while (i < count) : (i += 1) {
+                const key = arr[i];
+                var j: usize = i;
+                while (j > 0 and std.mem.order(u8, arr[j - 1].name, key.name) == .gt) : (j -= 1) {
+                    arr[j] = arr[j - 1];
+                }
+                arr[j] = key;
+            }
+            // Verify strict ordering (no duplicate kebab names)
+            var k: usize = 1;
+            while (k < count) : (k += 1) {
+                if (std.mem.eql(u8, arr[k - 1].name, arr[k].name)) {
+                    can_sort = false;
+                    break;
+                }
+            }
+        }
+        break :blk .{ .fields = arr, .sorted = can_sort };
+    };
+
+    return struct {
+        const fields: [count]DecodeFieldSpec = result.fields;
+        const sorted: bool = result.sorted;
+    };
+}
+
+fn findDecodeField(spec: *const DecodeStructSpec, name: []const u8) ?*const DecodeFieldSpec {
+    const fields = spec.fields;
+    if (spec.sorted and fields.len >= 8) {
+        var lo: usize = 0;
+        var hi: usize = fields.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (std.mem.order(u8, fields[mid].name, name)) {
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+                .eq => return &fields[mid],
+            }
+        }
+        return null;
+    }
+    if (spec.name_matcher) |matcher| {
+        for (fields) |*f| {
+            if (matcher(f.name, name)) return f;
+        }
+        return null;
+    }
+    for (fields) |*f| {
+        if (f.comptime_matcher) |cm| {
+            if (cm(name)) return f;
+        } else if (f.name.len == name.len and std.mem.eql(u8, f.name, name)) {
+            return f;
+        }
+    }
+    return null;
+}
+
+fn decodeNodesBySpec(spec: *const DecodeStructSpec, out: *anyopaque, nodes: Nodes, diag: ?*DecodeDiagnostics) anyerror!void {
+    const base: [*]u8 = @ptrCast(out);
+    var it = nodes;
+    while (it.next()) |node| {
+        const name = node.name();
+        const saved = if (diag) |d| d.pushSegment(name) else undefined;
+
+        var handled = false;
+        if (spec.pre_hook) |hook| {
+            handled = try hook(out, node);
+        }
+        if (!handled) {
+            if (findDecodeField(spec, name)) |field| {
+                const field_ptr: *anyopaque = @ptrCast(base + field.offset);
+                switch (field.kind) {
+                    .builtin => |bk| try decodeBuiltinScalar(bk, field_ptr, node),
+                    .enum_field => |es| try decodeEnumBySpec(es, field_ptr, node, spec.name_matcher),
+                    .substruct => |sub| try decodeStructNode(sub, field_ptr, node, diag),
+                    .opt_substruct => |os| try os.decode(field_ptr, os.spec, node, diag),
+                    .custom => |f| try f(field_ptr, node, diag),
+                }
+                handled = true;
+            }
+        }
+        if (!handled) {
+            if (spec.post_hook) |hook| {
+                handled = try hook(out, node);
+            }
+        }
+        if (!handled) return error.InvalidField;
+
+        if (diag) |d| d.restore(saved);
+    }
+}
+
+fn decodeStructNode(spec: *const DecodeStructSpec, out: *anyopaque, node: Node, diag: ?*DecodeDiagnostics) anyerror!void {
+    if (spec.try_decode_scalar) |f| {
+        if (try f(out, node)) return;
+    }
+    const n = node.raw();
+    if (n.args_len != 0 or n.props_len != 0) return error.WrongValueType;
+    return decodeNodesBySpec(spec, out, node.children(), diag);
+}
+
+fn decodeEnumBySpec(es: DecodeEnumSpec, ptr: *anyopaque, node: Node, matcher: ?NameMatcher) DecodeError!void {
+    const tv = try nodeScalar(node);
+    const s = tv.value.asString() orelse return error.WrongValueType;
+    if (matcher) |m| {
+        for (es.variants) |v| {
+            if (m(v.name, s)) {
+                es.write(ptr, v.value);
+                return;
+            }
+        }
+    } else {
+        for (es.variants) |v| {
+            if (v.name.len == s.len and std.mem.eql(u8, v.name, s)) {
+                es.write(ptr, v.value);
+                return;
+            }
+        }
+    }
+    return error.InvalidField;
+}
+
+fn decodeBuiltinScalar(kind: BuiltinScalar, ptr: *anyopaque, node: Node) DecodeError!void {
+    const tv = try nodeScalar(node);
+    switch (kind) {
+        .bool => @as(*bool, @ptrCast(@alignCast(ptr))).* = tv.value.asBool() orelse return error.WrongValueType,
+        .opt_bool => @as(*?bool, @ptrCast(@alignCast(ptr))).* = tv.value.asBool() orelse return error.WrongValueType,
+        .string => @as(*[]const u8, @ptrCast(@alignCast(ptr))).* = tv.value.asString() orelse return error.WrongValueType,
+        .opt_string => @as(*?[]const u8, @ptrCast(@alignCast(ptr))).* = tv.value.asString() orelse return error.WrongValueType,
+        .value => @as(*Value, @ptrCast(@alignCast(ptr))).* = tv.value,
+        .opt_value => @as(*?Value, @ptrCast(@alignCast(ptr))).* = tv.value,
+        .typed_value => @as(*TypedValue, @ptrCast(@alignCast(ptr))).* = tv,
+        .opt_typed_value => @as(*?TypedValue, @ptrCast(@alignCast(ptr))).* = tv,
+        .f32, .opt_f32, .f64, .opt_f64 => {
+            const f: f64 = switch (tv.value) {
+                .float => |fv| fv.value,
                 .integer => |i| @floatFromInt(i),
                 else => return error.WrongValueType,
-            },
-            .@"enum" => |info| blk: {
-                const s = tv.value.asString() orelse return error.WrongValueType;
-                inline for (info.field_names, info.field_values) |fnm, fv| if (nameMatches(fnm, s, Options)) break :blk @fromBackingInt(@intCast(fv));
-                return error.InvalidField;
-            },
-            else => @compileError("unsupported KDL scalar type: " ++ @typeName(T)),
-        };
-        return;
+            };
+            switch (kind) {
+                .f32 => @as(*f32, @ptrCast(@alignCast(ptr))).* = @floatCast(f),
+                .opt_f32 => @as(*?f32, @ptrCast(@alignCast(ptr))).* = @floatCast(f),
+                .f64 => @as(*f64, @ptrCast(@alignCast(ptr))).* = f,
+                .opt_f64 => @as(*?f64, @ptrCast(@alignCast(ptr))).* = f,
+                else => unreachable,
+            }
+        },
+        .u8, .opt_u8, .u16, .opt_u16, .u32, .opt_u32, .u64, .opt_u64, .u128, .opt_u128, .usize, .opt_usize, .i8, .opt_i8, .i16, .opt_i16, .i32, .opt_i32, .i64, .opt_i64, .i128, .opt_i128, .isize, .opt_isize => {
+            const iv: i128 = switch (tv.value) {
+                .integer => |i| i,
+                else => return error.WrongValueType,
+            };
+            switch (kind) {
+                .u8 => @as(*u8, @ptrCast(@alignCast(ptr))).* = std.math.cast(u8, iv) orelse return error.OutOfRange,
+                .opt_u8 => @as(*?u8, @ptrCast(@alignCast(ptr))).* = std.math.cast(u8, iv) orelse return error.OutOfRange,
+                .u16 => @as(*u16, @ptrCast(@alignCast(ptr))).* = std.math.cast(u16, iv) orelse return error.OutOfRange,
+                .opt_u16 => @as(*?u16, @ptrCast(@alignCast(ptr))).* = std.math.cast(u16, iv) orelse return error.OutOfRange,
+                .u32 => @as(*u32, @ptrCast(@alignCast(ptr))).* = std.math.cast(u32, iv) orelse return error.OutOfRange,
+                .opt_u32 => @as(*?u32, @ptrCast(@alignCast(ptr))).* = std.math.cast(u32, iv) orelse return error.OutOfRange,
+                .u64 => @as(*u64, @ptrCast(@alignCast(ptr))).* = std.math.cast(u64, iv) orelse return error.OutOfRange,
+                .opt_u64 => @as(*?u64, @ptrCast(@alignCast(ptr))).* = std.math.cast(u64, iv) orelse return error.OutOfRange,
+                .u128 => @as(*u128, @ptrCast(@alignCast(ptr))).* = std.math.cast(u128, iv) orelse return error.OutOfRange,
+                .opt_u128 => @as(*?u128, @ptrCast(@alignCast(ptr))).* = std.math.cast(u128, iv) orelse return error.OutOfRange,
+                .usize => @as(*usize, @ptrCast(@alignCast(ptr))).* = std.math.cast(usize, iv) orelse return error.OutOfRange,
+                .opt_usize => @as(*?usize, @ptrCast(@alignCast(ptr))).* = std.math.cast(usize, iv) orelse return error.OutOfRange,
+                .i8 => @as(*i8, @ptrCast(@alignCast(ptr))).* = std.math.cast(i8, iv) orelse return error.OutOfRange,
+                .opt_i8 => @as(*?i8, @ptrCast(@alignCast(ptr))).* = std.math.cast(i8, iv) orelse return error.OutOfRange,
+                .i16 => @as(*i16, @ptrCast(@alignCast(ptr))).* = std.math.cast(i16, iv) orelse return error.OutOfRange,
+                .opt_i16 => @as(*?i16, @ptrCast(@alignCast(ptr))).* = std.math.cast(i16, iv) orelse return error.OutOfRange,
+                .i32 => @as(*i32, @ptrCast(@alignCast(ptr))).* = std.math.cast(i32, iv) orelse return error.OutOfRange,
+                .opt_i32 => @as(*?i32, @ptrCast(@alignCast(ptr))).* = std.math.cast(i32, iv) orelse return error.OutOfRange,
+                .i64 => @as(*i64, @ptrCast(@alignCast(ptr))).* = std.math.cast(i64, iv) orelse return error.OutOfRange,
+                .opt_i64 => @as(*?i64, @ptrCast(@alignCast(ptr))).* = std.math.cast(i64, iv) orelse return error.OutOfRange,
+                .i128 => @as(*i128, @ptrCast(@alignCast(ptr))).* = iv,
+                .opt_i128 => @as(*?i128, @ptrCast(@alignCast(ptr))).* = iv,
+                .isize => @as(*isize, @ptrCast(@alignCast(ptr))).* = std.math.cast(isize, iv) orelse return error.OutOfRange,
+                .opt_isize => @as(*?isize, @ptrCast(@alignCast(ptr))).* = std.math.cast(isize, iv) orelse return error.OutOfRange,
+                else => unreachable,
+            }
+        },
     }
-    if (comptime @typeInfo(T) == .@"struct") {
-        const n = node.raw();
-        if (n.args_len != 0 or n.props_len != 0) return error.WrongValueType;
-        return decodeNodesIntoOptions(T, out, node.children(), Options);
-    }
-    @compileError("unsupported KDL decode field type: " ++ @typeName(T));
 }
 
 fn isScalarType(comptime T: type) bool {
@@ -1380,21 +1982,357 @@ fn comptimeKebab(comptime name: []const u8) *const [name.len]u8 {
     }
 }
 
-fn nameMatches(comptime field_name: []const u8, node_name: []const u8, comptime Options: type) bool {
-    if (comptime @hasDecl(Options, "fieldNameMatches")) return Options.fieldNameMatches(field_name, node_name);
-    const kebab = comptime comptimeKebab(field_name);
-    return node_name.len == kebab.len and std.mem.eql(u8, node_name, kebab);
-}
-
 pub fn encodeFrom(writer: anytype, value: anytype) !void {
     return encodeFromOptions(writer, value, DecodeOptions);
 }
 
 pub fn encodeFromOptions(writer: anytype, value: anytype, comptime Options: type) !void {
-    return encodeStruct(writer, value, Options, 0);
+    const T = @TypeOf(value);
+    const unit = if (comptime @hasDecl(Options, "indent")) Options.indent else "    ";
+    if (comptime @TypeOf(writer) == *std.Io.Writer and !structTreeHasComptimeField(T, Options)) {
+        const v = value;
+        const spec = comptime encodeStructSpec(T, Options);
+        if (comptime hasCustomEncodeError(T, Options)) {
+            return encodeStructBySpec(writer, spec, @ptrCast(&v), 0, unit);
+        } else {
+            encodeStructBySpec(writer, spec, @ptrCast(&v), 0, unit) catch |err| return @errorCast(err);
+        }
+    } else {
+        return encodeStructInline(writer, value, Options, 0);
+    }
 }
 
-fn encodeStruct(writer: anytype, value: anytype, comptime Options: type, comptime depth: usize) !void {
+// --- Table-driven struct encoder internals ---
+
+const EncodeEnumSpec = struct {
+    variants: []const EnumVariant,
+    read: *const fn (*const anyopaque) ?i128,
+};
+
+const EncodeOptStructSpec = struct {
+    spec: *const EncodeStructSpec,
+    unwrap: *const fn (*const anyopaque) ?*const anyopaque,
+};
+
+const EncodeCustomSpec = struct {
+    is_present: ?*const fn (*const anyopaque) bool,
+    write: *const fn (*std.Io.Writer, *const anyopaque) anyerror!void,
+};
+
+const EncodeFieldKind = union(enum) {
+    builtin: BuiltinScalar,
+    enum_field: EncodeEnumSpec,
+    substruct: *const EncodeStructSpec,
+    opt_substruct: EncodeOptStructSpec,
+    custom: EncodeCustomSpec,
+};
+
+const EncodeFieldSpec = struct {
+    name: []const u8,
+    offset: usize,
+    kind: EncodeFieldKind,
+};
+
+const EncodeStructSpec = struct {
+    fields: []const EncodeFieldSpec,
+    write_field_name: ?*const fn (*std.Io.Writer, []const u8) anyerror!void = null,
+};
+
+fn hasCustomEncodeError(comptime T: type, comptime Options: type) bool {
+    if (@hasDecl(Options, "encodeScalar") or @hasDecl(Options, "writeFieldName")) return true;
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_types) |FT| {
+        const C = if (@typeInfo(FT) == .optional) @typeInfo(FT).optional.child else FT;
+        if (isCustomScalar(C, Options)) return true;
+        if (@typeInfo(C) == .@"struct" and !isScalarType(C)) {
+            if (hasCustomEncodeError(C, Options)) return true;
+        }
+    }
+    return false;
+}
+
+fn structTreeHasComptimeField(comptime T: type, comptime Options: type) bool {
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_types, info.field_attrs) |FT, fa| {
+        if (fa.@"comptime") return true;
+        const C = if (@typeInfo(FT) == .optional) @typeInfo(FT).optional.child else FT;
+        if (@typeInfo(C) == .comptime_int or @typeInfo(C) == .comptime_float) return true;
+        if (@typeInfo(C) == .@"struct" and !isScalarType(C) and !isCustomScalar(C, Options)) {
+            if (structTreeHasComptimeField(C, Options)) return true;
+        }
+    }
+    return false;
+}
+
+fn encodeStructSpec(comptime T: type, comptime Options: type) *const EncodeStructSpec {
+    const S = struct {
+        const fields = buildEncodeFields(T, Options);
+        const spec: EncodeStructSpec = .{
+            .fields = &fields,
+            .write_field_name = if (@hasDecl(Options, "writeFieldName")) makeWriteFieldName(Options) else null,
+        };
+    };
+    return &S.spec;
+}
+
+fn makeWriteFieldName(comptime Options: type) *const fn (*std.Io.Writer, []const u8) anyerror!void {
+    return &(struct {
+        fn call(writer: *std.Io.Writer, name: []const u8) anyerror!void {
+            return Options.writeFieldName(writer, name);
+        }
+    }).call;
+}
+
+fn makeEnumReader(comptime E: type, comptime is_opt: bool) *const fn (*const anyopaque) ?i128 {
+    return &(struct {
+        fn call(ptr: *const anyopaque) ?i128 {
+            if (is_opt) {
+                const v = @as(*const ?E, @ptrCast(@alignCast(ptr))).* orelse return null;
+                return @intCast(@backingInt(v));
+            } else {
+                const v = @as(*const E, @ptrCast(@alignCast(ptr))).*;
+                return @intCast(@backingInt(v));
+            }
+        }
+    }).call;
+}
+
+fn makeOptStructUnwrap(comptime C: type) *const fn (*const anyopaque) ?*const anyopaque {
+    return &(struct {
+        fn call(ptr: *const anyopaque) ?*const anyopaque {
+            const opt: *const ?C = @ptrCast(@alignCast(ptr));
+            return if (opt.*) |*v| @ptrCast(v) else null;
+        }
+    }).call;
+}
+
+fn makeOptIsPresent(comptime C: type) *const fn (*const anyopaque) bool {
+    return &(struct {
+        fn call(ptr: *const anyopaque) bool {
+            return @as(*const ?C, @ptrCast(@alignCast(ptr))).* != null;
+        }
+    }).call;
+}
+
+fn makeCustomScalarEncoder(comptime FT: type, comptime Options: type) *const fn (*std.Io.Writer, *const anyopaque) anyerror!void {
+    return &(struct {
+        fn call(writer: *std.Io.Writer, ptr: *const anyopaque) anyerror!void {
+            const is_opt = @typeInfo(FT) == .optional;
+            const C = if (is_opt) @typeInfo(FT).optional.child else FT;
+            const v: C = if (is_opt) @as(*const ?C, @ptrCast(@alignCast(ptr))).*.? else @as(*const C, @ptrCast(@alignCast(ptr))).*;
+            const is_custom = comptime isCustomScalar(C, Options);
+            var custom_done = false;
+            if (comptime @hasDecl(Options, "encodeScalar")) {
+                custom_done = try Options.encodeScalar(writer, v);
+                if (!custom_done and is_custom) return error.WrongValueType;
+            } else if (is_custom) return error.WrongValueType;
+            if (comptime !is_custom) if (!custom_done) {
+                if (comptime builtinScalarKind(C)) |bk| {
+                    _ = try encodeBuiltinScalar(writer, bk, @ptrCast(&v));
+                } else if (comptime @typeInfo(C) == .@"enum") {
+                    const es: EncodeEnumSpec = .{ .variants = comptime enumVariants(C, false), .read = makeEnumReader(C, false) };
+                    try encodeEnumVal(writer, es.variants, @intCast(@backingInt(v)));
+                } else switch (@typeInfo(C)) {
+                    .int => try writer.print("{d}", .{v}),
+                    .float => try formatFloat(writer, .{ .value = @floatCast(v) }),
+                    else => @compileError("unsupported KDL encode scalar type: " ++ @typeName(C)),
+                }
+            };
+        }
+    }).call;
+}
+
+fn classifyEncodeField(comptime FT: type, comptime Options: type) EncodeFieldKind {
+    const is_opt = @typeInfo(FT) == .optional;
+    const C = if (is_opt) @typeInfo(FT).optional.child else FT;
+    const is_custom = isCustomScalar(C, Options);
+
+    if (isScalarType(C) or is_custom) {
+        if (@hasDecl(Options, "encodeScalar") or is_custom) {
+            return .{ .custom = .{
+                .is_present = if (is_opt) makeOptIsPresent(C) else null,
+                .write = makeCustomScalarEncoder(FT, Options),
+            } };
+        }
+        if (builtinScalarKind(FT)) |bk| {
+            return .{ .builtin = bk };
+        }
+        if (@typeInfo(C) == .@"enum") {
+            return .{ .enum_field = .{
+                .variants = enumVariants(C, false),
+                .read = makeEnumReader(C, is_opt),
+            } };
+        }
+        return .{ .custom = .{
+            .is_present = if (is_opt) makeOptIsPresent(C) else null,
+            .write = makeCustomScalarEncoder(FT, Options),
+        } };
+    }
+
+    if (@typeInfo(C) == .@"struct") {
+        const sub = encodeStructSpec(C, Options);
+        if (is_opt) {
+            return .{ .opt_substruct = .{ .spec = sub, .unwrap = makeOptStructUnwrap(C) } };
+        }
+        return .{ .substruct = sub };
+    }
+
+    @compileError("unsupported KDL encode field type: " ++ @typeName(C));
+}
+
+fn buildEncodeFields(comptime T: type, comptime Options: type) [@typeInfo(T).@"struct".field_names.len]EncodeFieldSpec {
+    const info = @typeInfo(T).@"struct";
+    const use_custom_name = @hasDecl(Options, "writeFieldName");
+    @setEvalBranchQuota(info.field_names.len * 200 + 2000);
+    var arr: [info.field_names.len]EncodeFieldSpec = undefined;
+    for (info.field_names, info.field_types, 0..) |fname, FT, i| {
+        arr[i] = .{
+            .name = if (use_custom_name) fname else comptimeKebab(fname),
+            .offset = @offsetOf(T, fname),
+            .kind = classifyEncodeField(FT, Options),
+        };
+    }
+    return arr;
+}
+
+fn writeIndent(writer: *std.Io.Writer, unit: []const u8, depth: usize) std.Io.Writer.Error!void {
+    for (0..depth) |_| try writer.writeAll(unit);
+}
+
+fn writeEncodedPrefix(writer: *std.Io.Writer, spec: *const EncodeStructSpec, name: []const u8, suffix: []const u8, depth: usize, unit: []const u8) anyerror!void {
+    try writeIndent(writer, unit, depth);
+    if (spec.write_field_name) |wfn| {
+        try wfn(writer, name);
+    } else {
+        try writer.writeAll(name);
+    }
+    try writer.writeAll(suffix);
+}
+
+fn encodeEnumVal(writer: *std.Io.Writer, variants: []const EnumVariant, val: i128) std.Io.Writer.Error!void {
+    for (variants) |v| {
+        if (v.value == val) return writer.writeAll(v.name);
+    }
+}
+
+fn encodeBuiltinIsPresent(kind: BuiltinScalar, ptr: *const anyopaque) bool {
+    return switch (kind) {
+        .opt_bool => @as(*const ?bool, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_string => @as(*const ?[]const u8, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_value => @as(*const ?Value, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_typed_value => @as(*const ?TypedValue, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_u8 => @as(*const ?u8, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_u16 => @as(*const ?u16, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_u32 => @as(*const ?u32, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_u64 => @as(*const ?u64, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_u128 => @as(*const ?u128, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_usize => @as(*const ?usize, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_i8 => @as(*const ?i8, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_i16 => @as(*const ?i16, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_i32 => @as(*const ?i32, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_i64 => @as(*const ?i64, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_i128 => @as(*const ?i128, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_isize => @as(*const ?isize, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_f32 => @as(*const ?f32, @ptrCast(@alignCast(ptr))).* != null,
+        .opt_f64 => @as(*const ?f64, @ptrCast(@alignCast(ptr))).* != null,
+        else => true,
+    };
+}
+
+fn encodeBuiltinScalar(writer: *std.Io.Writer, kind: BuiltinScalar, ptr: *const anyopaque) std.Io.Writer.Error!void {
+    switch (kind) {
+        .bool => return writer.writeAll(if (@as(*const bool, @ptrCast(@alignCast(ptr))).*) "#true" else "#false"),
+        .opt_bool => return writer.writeAll(if (@as(*const ?bool, @ptrCast(@alignCast(ptr))).*.?) "#true" else "#false"),
+        .string => return wStr(writer, @as(*const []const u8, @ptrCast(@alignCast(ptr))).*),
+        .opt_string => return wStr(writer, @as(*const ?[]const u8, @ptrCast(@alignCast(ptr))).*.?),
+        .value => return @as(*const Value, @ptrCast(@alignCast(ptr))).format(writer),
+        .opt_value => return @as(*const ?Value, @ptrCast(@alignCast(ptr))).*.?.format(writer),
+        .typed_value => return @as(*const TypedValue, @ptrCast(@alignCast(ptr))).format(writer),
+        .opt_typed_value => return @as(*const ?TypedValue, @ptrCast(@alignCast(ptr))).*.?.format(writer),
+        .f32 => return formatFloat(writer, .{ .value = @floatCast(@as(*const f32, @ptrCast(@alignCast(ptr))).*) }),
+        .opt_f32 => return formatFloat(writer, .{ .value = @floatCast(@as(*const ?f32, @ptrCast(@alignCast(ptr))).*.?) }),
+        .f64 => return formatFloat(writer, .{ .value = @as(*const f64, @ptrCast(@alignCast(ptr))).* }),
+        .opt_f64 => return formatFloat(writer, .{ .value = @as(*const ?f64, @ptrCast(@alignCast(ptr))).*.? }),
+        .u8, .opt_u8, .u16, .opt_u16, .u32, .opt_u32, .u64, .opt_u64, .u128, .opt_u128, .usize, .opt_usize => {
+            const v: u128 = switch (kind) {
+                .u8 => @as(*const u8, @ptrCast(@alignCast(ptr))).*,
+                .opt_u8 => @as(*const ?u8, @ptrCast(@alignCast(ptr))).*.?,
+                .u16 => @as(*const u16, @ptrCast(@alignCast(ptr))).*,
+                .opt_u16 => @as(*const ?u16, @ptrCast(@alignCast(ptr))).*.?,
+                .u32 => @as(*const u32, @ptrCast(@alignCast(ptr))).*,
+                .opt_u32 => @as(*const ?u32, @ptrCast(@alignCast(ptr))).*.?,
+                .u64 => @as(*const u64, @ptrCast(@alignCast(ptr))).*,
+                .opt_u64 => @as(*const ?u64, @ptrCast(@alignCast(ptr))).*.?,
+                .u128 => @as(*const u128, @ptrCast(@alignCast(ptr))).*,
+                .opt_u128 => @as(*const ?u128, @ptrCast(@alignCast(ptr))).*.?,
+                .usize => @as(*const usize, @ptrCast(@alignCast(ptr))).*,
+                .opt_usize => @as(*const ?usize, @ptrCast(@alignCast(ptr))).*.?,
+                else => unreachable,
+            };
+            return writer.printInt(v, 10, .lower, .{});
+        },
+        .i8, .opt_i8, .i16, .opt_i16, .i32, .opt_i32, .i64, .opt_i64, .i128, .opt_i128, .isize, .opt_isize => {
+            const v: i128 = switch (kind) {
+                .i8 => @as(*const i8, @ptrCast(@alignCast(ptr))).*,
+                .opt_i8 => @as(*const ?i8, @ptrCast(@alignCast(ptr))).*.?,
+                .i16 => @as(*const i16, @ptrCast(@alignCast(ptr))).*,
+                .opt_i16 => @as(*const ?i16, @ptrCast(@alignCast(ptr))).*.?,
+                .i32 => @as(*const i32, @ptrCast(@alignCast(ptr))).*,
+                .opt_i32 => @as(*const ?i32, @ptrCast(@alignCast(ptr))).*.?,
+                .i64 => @as(*const i64, @ptrCast(@alignCast(ptr))).*,
+                .opt_i64 => @as(*const ?i64, @ptrCast(@alignCast(ptr))).*.?,
+                .i128 => @as(*const i128, @ptrCast(@alignCast(ptr))).*,
+                .opt_i128 => @as(*const ?i128, @ptrCast(@alignCast(ptr))).*.?,
+                .isize => @as(*const isize, @ptrCast(@alignCast(ptr))).*,
+                .opt_isize => @as(*const ?isize, @ptrCast(@alignCast(ptr))).*.?,
+                else => unreachable,
+            };
+            return writer.printInt(v, 10, .lower, .{});
+        },
+    }
+}
+
+fn encodeStructBySpec(writer: *std.Io.Writer, spec: *const EncodeStructSpec, ptr: *const anyopaque, depth: usize, unit: []const u8) anyerror!void {
+    const base: [*]const u8 = @ptrCast(ptr);
+    for (spec.fields) |field| {
+        const field_ptr: *const anyopaque = @ptrCast(base + field.offset);
+        switch (field.kind) {
+            .builtin => |bk| {
+                if (!encodeBuiltinIsPresent(bk, field_ptr)) continue;
+                try writeEncodedPrefix(writer, spec, field.name, " ", depth, unit);
+                try encodeBuiltinScalar(writer, bk, field_ptr);
+                try writer.writeByte('\n');
+            },
+            .enum_field => |es| {
+                const val = es.read(field_ptr) orelse continue;
+                try writeEncodedPrefix(writer, spec, field.name, " ", depth, unit);
+                try encodeEnumVal(writer, es.variants, val);
+                try writer.writeByte('\n');
+            },
+            .substruct => |sub| {
+                try writeEncodedPrefix(writer, spec, field.name, " {\n", depth, unit);
+                try encodeStructBySpec(writer, sub, field_ptr, depth + 1, unit);
+                try writeIndent(writer, unit, depth);
+                try writer.writeAll("}\n");
+            },
+            .opt_substruct => |os| {
+                const sub_ptr = os.unwrap(field_ptr) orelse continue;
+                try writeEncodedPrefix(writer, spec, field.name, " {\n", depth, unit);
+                try encodeStructBySpec(writer, os.spec, sub_ptr, depth + 1, unit);
+                try writeIndent(writer, unit, depth);
+                try writer.writeAll("}\n");
+            },
+            .custom => |cs| {
+                if (cs.is_present) |check| if (!check(field_ptr)) continue;
+                try writeEncodedPrefix(writer, spec, field.name, " ", depth, unit);
+                try cs.write(writer, field_ptr);
+                try writer.writeByte('\n');
+            },
+        }
+    }
+}
+
+fn encodeStructInline(writer: anytype, value: anytype, comptime Options: type, comptime depth: usize) !void {
     const info = @typeInfo(@TypeOf(value)).@"struct";
     const unit = if (comptime @hasDecl(Options, "indent")) Options.indent else "    ";
     const indent = comptime blk: {
@@ -1429,7 +2367,7 @@ fn encodeStruct(writer: anytype, value: anytype, comptime Options: type, comptim
                 try writer.writeByte('\n');
             } else if (comptime @typeInfo(T) == .@"struct") {
                 try writeFieldPrefix(writer, indent, fname, " {\n", Options);
-                try encodeStruct(writer, v, Options, depth + 1);
+                try encodeStructInline(writer, v, Options, depth + 1);
                 try writer.writeAll(comptime (indent ++ "}\n"));
             } else @compileError("unsupported KDL encode field type: " ++ @typeName(T));
         }

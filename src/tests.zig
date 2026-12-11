@@ -376,3 +376,150 @@ test "decodeSliceInto overlay, Options.decodeNode pre-hook, and isParseError" {
     try testing.expect(!kdl.isParseError(error.InvalidField));
     try testing.expect(!kdl.isParseError(error.WrongValueType));
 }
+
+test "DecodeDiagnostics error paths, rollback, reuse, and formatting" {
+    const Exposure = struct {
+        auto_exposure: bool = true,
+        max_us: u16 = 1000,
+    };
+    const Sensor = struct {
+        width: u16 = 1920,
+        exposure: ?Exposure = null,
+    };
+    const Config = struct {
+        enabled: bool = false,
+        sensor: Sensor = .{},
+        opt_sensor: ?Sensor = null,
+    };
+
+    var diag: kdl.DecodeDiagnostics = .{};
+    var cfg: Config = .{};
+
+    // Deep nested OutOfRange
+    try testing.expectError(error.OutOfRange, kdl.decodeSliceIntoDiag(
+        Config,
+        &cfg,
+        testing.allocator,
+        "sensor { width 1280; exposure { max-us 99999 } }\n",
+        &diag,
+    ));
+    try testing.expectEqualStrings("sensor.exposure.max-us", diag.path());
+    try testing.expectEqualStrings("max-us", diag.leaf());
+    try testing.expect(!diag.truncated);
+
+    // Optional nested struct stays null when decoding fails
+    try testing.expect(cfg.sensor.exposure == null);
+
+    // Format helper
+    var fmt_buf: [64]u8 = undefined;
+    var fmt_w: std.Io.Writer = .fixed(&fmt_buf);
+    try fmt_w.print("{f}", .{diag});
+    try testing.expectEqualStrings("sensor.exposure.max-us", fmt_w.buffered());
+
+    // Reuse diag on a new error (escaped node name survives doc.deinit in decodeSliceIntoDiag)
+    try testing.expectError(error.InvalidField, kdl.decodeSliceIntoDiag(
+        Config,
+        &cfg,
+        testing.allocator,
+        "opt-sensor { \"bad\\nfield\" 1 }\n",
+        &diag,
+    ));
+    try testing.expectEqualStrings("opt-sensor.bad\nfield", diag.path());
+    try testing.expectEqualStrings("bad\nfield", diag.leaf());
+    try testing.expect(cfg.opt_sensor == null);
+
+    // Reuse diag on success resets path to empty
+    try kdl.decodeSliceIntoDiag(Config, &cfg, testing.allocator, "enabled #true\nsensor { width 640 }\n", &diag);
+    try testing.expectEqualStrings("", diag.path());
+    try testing.expectEqual(@as(u16, 640), cfg.sensor.width);
+
+    // Parse error leaves path empty
+    try testing.expectError(error.UnexpectedToken, kdl.decodeSliceIntoDiag(Config, &cfg, testing.allocator, "enabled true\n", &diag));
+    try testing.expectEqualStrings("", diag.path());
+
+    // decodeIntoDiag and decodeNodeIntoDiag / decodeNodesIntoDiag
+    try testing.expectError(error.WrongValueType, kdl.decodeIntoDiag(Config, testing.allocator, "enabled 123\n", &diag));
+    try testing.expectEqualStrings("enabled", diag.path());
+
+    var doc = try parse(testing.allocator, "sensor { exposure { auto-exposure \"nope\" } }\n");
+    defer doc.deinit();
+    try testing.expectError(error.WrongValueType, kdl.decodeNodeIntoDiag(Config, &cfg, doc.getNode("sensor").?, &diag));
+    try testing.expectEqualStrings("sensor.exposure.auto-exposure", diag.path());
+}
+
+test "table-driven decode/encode: binary search (>=16 fields), exotic ints, custom matchers" {
+    const BigFlat = struct {
+        f01: u8 = 0,
+        f02: u16 = 0,
+        f03: u32 = 0,
+        f04: u64 = 0,
+        f05: i8 = 0,
+        f06: i16 = 0,
+        f07: i32 = 0,
+        f08: i64 = 0,
+        f09: f32 = 0,
+        f10: f64 = 0,
+        f11: bool = false,
+        f12: ?u16 = null,
+        f13: ?bool = null,
+        f14: u4 = 0,
+        f15: ?u12 = null,
+        f16: usize = 0,
+        f17: isize = 0,
+        ignored_arr: [2]u8 = .{ 1, 2 },
+    };
+
+    var bf: BigFlat = .{};
+    try kdl.decodeSliceInto(BigFlat, &bf, testing.allocator,
+        \\f17 -77
+        \\f01 12
+        \\f14 15
+        \\f15 4095
+        \\f11 #true
+        \\f12 1234
+        \\f09 2.5
+        \\f16 999
+    );
+    try testing.expectEqual(@as(u8, 12), bf.f01);
+    try testing.expectEqual(@as(u4, 15), bf.f14);
+    try testing.expectEqual(@as(u12, 4095), bf.f15.?);
+    try testing.expectEqual(true, bf.f11);
+    try testing.expectEqual(@as(u16, 1234), bf.f12.?);
+    try testing.expectEqual(@as(usize, 999), bf.f16);
+    try testing.expectEqual(@as(isize, -77), bf.f17);
+    try testing.expectError(error.OutOfRange, kdl.decodeSliceInto(BigFlat, &bf, testing.allocator, "f14 16\n"));
+
+    // Custom runtime fieldNameMatches (exact snake_case match) + writeFieldName
+    const SnakeOpts = struct {
+        pub fn fieldNameMatches(field_name: []const u8, node_name: []const u8) bool {
+            return std.mem.eql(u8, field_name, node_name);
+        }
+        pub fn writeFieldName(writer: anytype, name: []const u8) !void {
+            try writer.writeAll(name);
+        }
+    };
+    const SnakeCfg = struct {
+        my_value: u16 = 0,
+        my_mode: enum { fast_mode, slow_mode } = .fast_mode,
+    };
+    var sc: SnakeCfg = .{};
+    try kdl.decodeSliceIntoOptions(SnakeCfg, &sc, testing.allocator, "my_value 42\nmy_mode slow_mode\n", SnakeOpts);
+    try testing.expectEqual(@as(u16, 42), sc.my_value);
+    try testing.expectEqual(SnakeCfg{ .my_value = 42, .my_mode = .slow_mode }, sc);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try kdl.encodeFromOptions(&out.writer, sc, SnakeOpts);
+    try testing.expectEqualStrings("my_value 42\nmy_mode slow-mode\n", out.written());
+
+    // Comptime fieldNameMatches variant
+    const ComptimeMatchOpts = struct {
+        pub fn fieldNameMatches(comptime field_name: []const u8, node_name: []const u8) bool {
+            return std.mem.eql(u8, field_name, node_name);
+        }
+    };
+    var sc2: SnakeCfg = .{};
+    try kdl.decodeSliceIntoOptions(SnakeCfg, &sc2, testing.allocator, "my_value 7\nmy_mode slow_mode\n", ComptimeMatchOpts);
+    try testing.expectEqual(@as(u16, 7), sc2.my_value);
+    try testing.expectEqual(SnakeCfg{ .my_value = 7, .my_mode = .slow_mode }, sc2);
+}
